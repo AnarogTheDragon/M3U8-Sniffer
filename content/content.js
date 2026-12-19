@@ -1,0 +1,1733 @@
+/**
+ * Content Script for M3U8 Sniffer (Manifest V3)
+ * Handles in-page UI injection, communication with service-worker, and DOM media inspection.
+ */
+
+(function () {
+    'use strict';
+
+    if (window.__M3U8_SNIFFER_INITIALIZED__) return;
+    window.__M3U8_SNIFFER_INITIALIZED__ = true;
+
+    const EPHEMERAL_QUERY_PARAMS = new Set([
+        'acctoken', 'token', 'auth', 'sig', 'signature', 'hash', 'mac', 'hmac',
+        'exp', 'expires', 'expire', 'hdnts', 'policy', 'key-pair-id',
+        'range', 'bytestart', 'byteend', 'start', 'end', 'offset',
+        'cb', 'cachebuster', 'rand', '_', 'ts', 't'
+    ]);
+
+    const IDENTIFYING_QUERY_PARAMS = new Set([
+        'file', 'id', 'v', 'video', 'video_id', 'vid', 'stream', 'media',
+        'src', 'url', 'key', 'path', 'item', 'clip', 'name', 'quality', 'res', 'format'
+    ]);
+
+    function canonicalUrl(url) {
+        try {
+            const parsed = new URL(url);
+            const pathLower = parsed.pathname.toLowerCase();
+            const isStaticMediaPath = /\.(m3u8|mp4|m4v|webm|mov|mkv|ogv|flv|mp3|m4a|ogg|opus|wav|flac|aac)$/i.test(pathLower);
+
+            if (!parsed.search) {
+                return `${parsed.origin}${parsed.pathname}`.toLowerCase();
+            }
+
+            const kept = [];
+            for (const [k, v] of parsed.searchParams.entries()) {
+                const keyLower = k.toLowerCase();
+                if (isStaticMediaPath) {
+                    if (IDENTIFYING_QUERY_PARAMS.has(keyLower)) {
+                        kept.push([keyLower, v.toLowerCase()]);
+                    }
+                } else if (!EPHEMERAL_QUERY_PARAMS.has(keyLower)) {
+                    kept.push([keyLower, v.toLowerCase()]);
+                }
+            }
+
+            if (kept.length === 0) {
+                return `${parsed.origin}${parsed.pathname}`.toLowerCase();
+            }
+
+            kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+            const query = kept.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+            return `${parsed.origin}${parsed.pathname}?${query}`.toLowerCase();
+        } catch (e) {
+            return (url || '').split('?')[0].toLowerCase();
+        }
+    }
+
+    function escapeHtml(str) {
+        return String(str ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    class M3U8Panel {
+        constructor() {
+            this.host = null;
+            this.shadow = null;
+            this.container = null;
+            this.pill = null;
+            this.streams = [];
+            this.selectedVariants = new Map();
+            this.isMinimized = false;
+            this.isVisible = false;
+            this.userManuallyHid = false;
+            this.destroyed = false;
+
+            this.sortBy = 'newest';
+            this.typeFilter = 'all';
+            this.minWidth = 0;
+            this.minHeight = 0;
+            this.minDuration = 0;
+
+            this.isDragging = false;
+            this.wasDragging = false;
+            this.dragStartX = 0;
+            this.dragStartY = 0;
+            this.initialLeft = 0;
+            this.initialTop = 0;
+
+            this._resizeRaf = null;
+            this._onWindowResize = null;
+            this._activePointerMove = null;
+            this._activePointerUp = null;
+            this._onDomMount = null;
+        }
+
+        async init() {
+            if (this.destroyed) return;
+
+            const staleHost = document.getElementById('m3u8-sniffer-host');
+            if (staleHost) {
+                staleHost.remove();
+            }
+
+            this.host = document.createElement('div');
+            this.host.id = 'm3u8-sniffer-host';
+            this.host.style.position = 'fixed';
+            this.host.style.zIndex = '2147483647';
+            this.host.style.right = '24px';
+            this.host.style.bottom = '24px';
+            this.host.style.width = 'auto';
+            this.host.style.height = 'auto';
+            this.host.style.display = 'none';
+            this.host.style.pointerEvents = 'none';
+
+            this.shadow = this.host.attachShadow({ mode: 'open' });
+
+            try {
+                const saved = await chrome.storage.local.get(['m3u8_panel_pos', 'm3u8_panel_minimized', 'm3u8_panel_filters']);
+                if (this.destroyed) return;
+
+                if (saved.m3u8_panel_minimized !== undefined) {
+                    this.isMinimized = !!saved.m3u8_panel_minimized;
+                }
+                if (saved.m3u8_panel_filters) {
+                    this.sortBy = saved.m3u8_panel_filters.sortBy || this.sortBy;
+                    this.typeFilter = saved.m3u8_panel_filters.typeFilter || 'all';
+                    this.minWidth = saved.m3u8_panel_filters.minWidth || 0;
+                    this.minHeight = saved.m3u8_panel_filters.minHeight || 0;
+                    this.minDuration = saved.m3u8_panel_filters.minDuration || 0;
+                }
+                this.renderShell();
+                this.attachDragEvents();
+                this.attachResizeObserver();
+
+                if (saved.m3u8_panel_pos) {
+                    this.applySavedPosition(saved.m3u8_panel_pos);
+                } else {
+                    this.applySavedPosition(null);
+                }
+            } catch (e) {
+                if (this.destroyed) return;
+                this.renderShell();
+                this.attachDragEvents();
+                this.attachResizeObserver();
+                this.applySavedPosition(null);
+            }
+
+            if (this.destroyed) return;
+
+            const mount = () => {
+                if (this.destroyed || !this.host) return;
+                if (document.body && !document.body.contains(this.host)) {
+                    document.body.appendChild(this.host);
+                } else if (!document.documentElement.contains(this.host)) {
+                    document.documentElement.appendChild(this.host);
+                }
+            };
+
+            if (document.body) {
+                mount();
+            } else {
+                this._onDomMount = mount;
+                window.addEventListener('DOMContentLoaded', mount, { once: true });
+            }
+        }
+
+        renderShell() {
+            this.shadow.innerHTML = `
+                <style>
+                    * {
+                        box-sizing: border-box;
+                        margin: 0;
+                        padding: 0;
+                        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+                        -webkit-font-smoothing: antialiased;
+                    }
+
+                    .widget-root {
+                        pointer-events: auto;
+                        width: 400px;
+                        max-width: calc(100vw - 32px);
+                        background: #131418;
+                        color: #e2e8f0;
+                        border: 1px solid #2d3139;
+                        border-radius: 12px;
+                        box-shadow: 0 12px 35px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.05);
+                        overflow: hidden;
+                        display: flex;
+                        flex-direction: column;
+                        font-size: 13px;
+                        user-select: none;
+                        transition: transform 0.15s ease, opacity 0.15s ease;
+                    }
+
+                    .widget-header {
+                        background: #1a1c23;
+                        border-bottom: 1px solid #2d3139;
+                        padding: 10px 14px;
+                        display: flex;
+                        align-items: center;
+                        justify-content: space-between;
+                        cursor: grab;
+                    }
+                    .widget-header:active {
+                        cursor: grabbing;
+                    }
+                    .header-title-group {
+                        display: flex;
+                        align-items: center;
+                        gap: 8px;
+                    }
+                    .drag-handle {
+                        color: #64748b;
+                        font-size: 14px;
+                        display: flex;
+                        align-items: center;
+                    }
+                    .header-title {
+                        font-weight: 700;
+                        font-size: 13px;
+                        background: linear-gradient(135deg, #a5b4fc 0%, #c084fc 100%);
+                        -webkit-background-clip: text;
+                        -webkit-text-fill-color: transparent;
+                    }
+                    .stream-count-badge {
+                        background: #312e81;
+                        color: #c7d2fe;
+                        font-size: 11px;
+                        font-weight: 600;
+                        padding: 2px 7px;
+                        border-radius: 10px;
+                        border: 1px solid #4338ca;
+                    }
+                    .header-actions {
+                        display: flex;
+                        align-items: center;
+                        gap: 6px;
+                    }
+                    .hdr-btn {
+                        background: transparent;
+                        border: none;
+                        color: #94a3b8;
+                        cursor: pointer;
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 6px;
+                        display: flex;
+                        align-items: center;
+                        justify-content: center;
+                        font-size: 13px;
+                        transition: background 0.15s, color 0.15s;
+                    }
+                    .hdr-btn:hover {
+                        background: #2a2e39;
+                        color: #f1f5f9;
+                    }
+
+                    .widget-toolbar {
+                        padding: 8px 12px;
+                        background: #16181f;
+                        border-bottom: 1px solid #262932;
+                        display: flex;
+                        flex-direction: column;
+                        gap: 6px;
+                    }
+                    .toolbar-row {
+                        display: flex;
+                        align-items: center;
+                        gap: 6px;
+                        width: 100%;
+                    }
+                    .control-group {
+                        display: flex;
+                        align-items: center;
+                        gap: 4px;
+                        flex: 1;
+                    }
+                    .control-label {
+                        font-size: 11px;
+                        color: #94a3b8;
+                        white-space: nowrap;
+                    }
+                    .select-input {
+                        background: #20232c;
+                        color: #f8fafc;
+                        border: 1px solid #333846;
+                        border-radius: 6px;
+                        padding: 4px 6px;
+                        font-size: 11px;
+                        outline: none;
+                        cursor: pointer;
+                        width: 100%;
+                    }
+                    .select-input:focus {
+                        border-color: #6366f1;
+                    }
+
+                    .num-input {
+                        background: #20232c;
+                        color: #f8fafc;
+                        border: 1px solid #333846;
+                        border-radius: 6px;
+                        padding: 4px 6px;
+                        font-size: 11px;
+                        outline: none;
+                        width: 100%;
+                        min-width: 0;
+                        transition: border-color 0.15s;
+                    }
+                    .num-input::placeholder {
+                        color: #64748b;
+                        font-size: 10px;
+                    }
+                    .num-input:focus {
+                        border-color: #6366f1;
+                    }
+                    .num-input.active {
+                        border-color: #818cf8;
+                        background: #1e1b4b;
+                    }
+
+                    .btn-reset-filters {
+                        background: #20232c;
+                        color: #94a3b8;
+                        border: 1px solid #333846;
+                        border-radius: 6px;
+                        padding: 4px 8px;
+                        font-size: 11px;
+                        cursor: pointer;
+                        white-space: nowrap;
+                        transition: all 0.15s;
+                    }
+                    .btn-reset-filters:hover {
+                        background: #2d313f;
+                        color: #f8fafc;
+                        border-color: #4b5563;
+                    }
+
+                    .stream-list {
+                        padding: 10px 12px;
+                        max-height: 400px;
+                        overflow-y: auto;
+                        display: flex;
+                        flex-direction: column;
+                        gap: 10px;
+                    }
+                    .stream-list::-webkit-scrollbar {
+                        width: 5px;
+                    }
+                    .stream-list::-webkit-scrollbar-track {
+                        background: #131418;
+                    }
+                    .stream-list::-webkit-scrollbar-thumb {
+                        background: #2d3139;
+                        border-radius: 4px;
+                    }
+
+                    .empty-state {
+                        padding: 24px 12px;
+                        text-align: center;
+                        color: #64748b;
+                        font-size: 12px;
+                    }
+
+                    .media-card {
+                        background: #1c1e26;
+                        border: 1px solid #2d313d;
+                        border-radius: 8px;
+                        padding: 10px;
+                        display: flex;
+                        flex-direction: column;
+                        gap: 8px;
+                        transition: border-color 0.15s;
+                    }
+                    .media-card:hover {
+                        border-color: #4338ca;
+                    }
+
+                    .card-header {
+                        display: flex;
+                        align-items: flex-start;
+                        justify-content: space-between;
+                        gap: 8px;
+                    }
+                    .media-type-icon {
+                        font-size: 15px;
+                        line-height: 1;
+                        padding-top: 2px;
+                    }
+                    .media-info {
+                        flex: 1;
+                        display: flex;
+                        flex-direction: column;
+                        gap: 3px;
+                        overflow: hidden;
+                    }
+                    .media-title {
+                        font-weight: 700;
+                        color: #f8fafc;
+                        font-size: 12px;
+                        white-space: nowrap;
+                        overflow: hidden;
+                        text-overflow: ellipsis;
+                    }
+                    .media-subtext {
+                        font-size: 11px;
+                        color: #94a3b8;
+                        white-space: nowrap;
+                        overflow: hidden;
+                        text-overflow: ellipsis;
+                    }
+                    .media-badges {
+                        display: flex;
+                        align-items: center;
+                        gap: 6px;
+                        flex-wrap: wrap;
+                        margin-top: 2px;
+                    }
+                    .badge {
+                        font-size: 11px;
+                        padding: 1px 6px;
+                        border-radius: 4px;
+                        font-weight: 600;
+                    }
+                    .badge-duration {
+                        background: #1e293b;
+                        color: #38bdf8;
+                        border: 1px solid #0284c7;
+                    }
+                    .badge-size {
+                        background: #142820;
+                        color: #4ade80;
+                        border: 1px solid #166534;
+                    }
+                    .badge-live {
+                        background: #3f1212;
+                        color: #f87171;
+                        border: 1px solid #991b1b;
+                    }
+                    .badge-format {
+                        background: #231c36;
+                        color: #c084fc;
+                        border: 1px solid #6b21a8;
+                    }
+
+                    .variant-chips {
+                        display: flex;
+                        flex-wrap: wrap;
+                        gap: 5px;
+                    }
+                    .variant-chip {
+                        background: #252834;
+                        color: #cbd5e1;
+                        border: 1px solid #383e50;
+                        border-radius: 5px;
+                        padding: 3px 7px;
+                        font-size: 11px;
+                        cursor: pointer;
+                        display: flex;
+                        align-items: center;
+                        gap: 4px;
+                        transition: all 0.15s;
+                    }
+                    .variant-chip:hover {
+                        background: #313647;
+                        color: #ffffff;
+                    }
+                    .variant-chip.active {
+                        background: #4f46e5;
+                        color: #ffffff;
+                        border-color: #6366f1;
+                        font-weight: 600;
+                    }
+                    .variant-chip.chip-audio {
+                        border-color: #7c3aed;
+                    }
+                    .variant-chip.chip-audio.active {
+                        background: #7c3aed;
+                        border-color: #a855f7;
+                    }
+
+                    .card-actions {
+                        display: flex;
+                        align-items: center;
+                        gap: 6px;
+                        margin-top: 2px;
+                    }
+                    .btn-copy-primary {
+                        flex: 1;
+                        background: #4f46e5;
+                        color: #ffffff;
+                        border: none;
+                        border-radius: 6px;
+                        padding: 6px 10px;
+                        font-size: 12px;
+                        font-weight: 600;
+                        cursor: pointer;
+                        display: flex;
+                        align-items: center;
+                        justify-content: center;
+                        gap: 6px;
+                        transition: background 0.15s, transform 0.05s;
+                    }
+                    .btn-copy-primary:hover {
+                        background: #4338ca;
+                    }
+                    .btn-copy-primary:active {
+                        transform: scale(0.98);
+                    }
+                    .btn-copy-primary.copied {
+                        background: #16a34a !important;
+                    }
+
+                    .btn-copy-secondary {
+                        background: #262935;
+                        color: #94a3b8;
+                        border: 1px solid #373c4d;
+                        border-radius: 6px;
+                        padding: 6px 9px;
+                        font-size: 11px;
+                        cursor: pointer;
+                        white-space: nowrap;
+                        transition: background 0.15s, color 0.15s;
+                    }
+                    .btn-copy-secondary:hover {
+                        background: #323746;
+                        color: #e2e8f0;
+                    }
+
+                    .minimized-pill {
+                        pointer-events: auto;
+                        background: #1e1b4b;
+                        color: #e0e7ff;
+                        border: 1px solid #4f46e5;
+                        border-radius: 20px;
+                        padding: 6px 14px;
+                        font-weight: 600;
+                        font-size: 12px;
+                        display: none;
+                        align-items: center;
+                        gap: 8px;
+                        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+                        cursor: grab;
+                        user-select: none;
+                        transition: transform 0.15s, background 0.15s;
+                    }
+                    .minimized-pill:hover {
+                        background: #312e81;
+                        transform: scale(1.02);
+                    }
+                    .minimized-pill:active {
+                        cursor: grabbing;
+                    }
+                    .pill-count {
+                        background: #6366f1;
+                        color: #ffffff;
+                        font-size: 10px;
+                        padding: 1px 6px;
+                        border-radius: 10px;
+                    }
+                </style>
+
+                <div class="widget-root" id="widget-main" style="display: ${this.isMinimized ? 'none' : 'flex'};">
+                    <div class="widget-header" id="drag-header">
+                        <div class="header-title-group">
+                            <span class="drag-handle">⠿</span>
+                            <span class="header-title">M3U8 Sniffer</span>
+                            <span class="stream-count-badge" id="stream-count-badge">0</span>
+                        </div>
+                        <div class="header-actions">
+                            <button class="hdr-btn" id="btn-minimize" title="Minimize to pill">−</button>
+                            <button class="hdr-btn" id="btn-clear" title="Clear list">🗑</button>
+                            <button class="hdr-btn" id="btn-close" title="Hide widget">✕</button>
+                        </div>
+                    </div>
+
+                    <div class="widget-toolbar">
+                        <div class="toolbar-row">
+                            <div class="control-group" style="flex: 1.2;">
+                                <label class="control-label">Sort:</label>
+                                <select class="select-input" id="select-sort">
+                                    <option value="newest" ${this.sortBy === 'newest' ? 'selected' : ''}>Newest</option>
+                                    <option value="duration_desc" ${this.sortBy === 'duration_desc' ? 'selected' : ''}>Duration (Long → Short)</option>
+                                    <option value="duration_asc" ${this.sortBy === 'duration_asc' ? 'selected' : ''}>Duration (Short → Long)</option>
+                                    <option value="size_desc" ${this.sortBy === 'size_desc' ? 'selected' : ''}>Size (High → Low)</option>
+                                    <option value="res_desc" ${this.sortBy === 'res_desc' ? 'selected' : ''}>Resolution (High → Low)</option>
+                                </select>
+                            </div>
+                            <div class="control-group" style="flex: 0.9;">
+                                <label class="control-label">Type:</label>
+                                <select class="select-input" id="select-type">
+                                    <option value="all" ${this.typeFilter === 'all' ? 'selected' : ''}>All</option>
+                                    <option value="video" ${this.typeFilter === 'video' ? 'selected' : ''}>Video</option>
+                                    <option value="audio" ${this.typeFilter === 'audio' ? 'selected' : ''}>Audio</option>
+                                </select>
+                            </div>
+                            <button class="btn-reset-filters" id="btn-reset-filters" title="Reset all resolution & duration filters">↺ Reset</button>
+                        </div>
+
+                        <div class="toolbar-row">
+                            <div class="control-group" title="Filter by minimum width in pixels (e.g. 1280 or 1920)">
+                                <label class="control-label">W≥</label>
+                                <input type="number" class="num-input ${this.minWidth > 0 ? 'active' : ''}" id="input-min-w" placeholder="Min W (px)" min="0" step="10" value="${this.minWidth > 0 ? this.minWidth : ''}">
+                            </div>
+                            <div class="control-group" title="Filter by minimum height in pixels (e.g. 720 or 1080)">
+                                <label class="control-label">H≥</label>
+                                <input type="number" class="num-input ${this.minHeight > 0 ? 'active' : ''}" id="input-min-h" placeholder="Min H (px)" min="0" step="10" value="${this.minHeight > 0 ? this.minHeight : ''}">
+                            </div>
+                            <div class="control-group" title="Filter by minimum duration in seconds (e.g. 10s)">
+                                <label class="control-label">Dur≥</label>
+                                <input type="number" class="num-input ${this.minDuration > 0 ? 'active' : ''}" id="input-min-dur" placeholder="Min Sec (s)" min="0" step="1" value="${this.minDuration > 0 ? this.minDuration : ''}">
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="stream-list" id="stream-list-container">
+                        <div class="empty-state">No video or .m3u8 media detected on this page yet.</div>
+                    </div>
+                </div>
+
+                <div class="minimized-pill" id="widget-pill" style="display: ${this.isMinimized ? 'flex' : 'none'};">
+                    <span>🎬</span>
+                    <span>M3U8 Sniffer</span>
+                    <span class="pill-count" id="pill-count">0</span>
+                </div>
+            `;
+
+            this.container = this.shadow.getElementById('widget-main');
+            this.pill = this.shadow.getElementById('widget-pill');
+
+            this.attachControlListeners();
+        }
+
+        attachControlListeners() {
+            const btnMinimize = this.shadow.getElementById('btn-minimize');
+            const btnClose = this.shadow.getElementById('btn-close');
+            const btnClear = this.shadow.getElementById('btn-clear');
+            const btnResetFilters = this.shadow.getElementById('btn-reset-filters');
+            const selectSort = this.shadow.getElementById('select-sort');
+            const selectType = this.shadow.getElementById('select-type');
+            const inputMinW = this.shadow.getElementById('input-min-w');
+            const inputMinH = this.shadow.getElementById('input-min-h');
+            const inputMinDur = this.shadow.getElementById('input-min-dur');
+
+            btnMinimize.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.setMinimized(true);
+            });
+
+            this.pill.addEventListener('click', (e) => {
+                if (this.wasDragging) return;
+                this.setMinimized(false);
+            });
+
+            btnClose.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (this.host) this.host.style.display = 'none';
+                this.isVisible = false;
+                this.userManuallyHid = true;
+            });
+
+            btnClear.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                this.streams = [];
+                this.selectedVariants.clear();
+                sentMediaUrls.clear();
+                try {
+                    await chrome.runtime.sendMessage({ type: 'CLEAR_TAB_STREAMS' });
+                } catch (err) {}
+                this.renderStreams();
+            });
+
+            btnResetFilters.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.minWidth = 0;
+                this.minHeight = 0;
+                this.minDuration = 0;
+                this.typeFilter = 'all';
+
+                inputMinW.value = '';
+                inputMinH.value = '';
+                inputMinDur.value = '';
+                selectType.value = 'all';
+
+                inputMinW.classList.remove('active');
+                inputMinH.classList.remove('active');
+                inputMinDur.classList.remove('active');
+
+                this.saveFilters();
+                this.renderStreams();
+            });
+
+            selectSort.addEventListener('change', (e) => {
+                this.sortBy = e.target.value;
+                this.saveFilters();
+                this.renderStreams();
+            });
+
+            selectType.addEventListener('change', (e) => {
+                this.typeFilter = e.target.value;
+                this.saveFilters();
+                this.renderStreams();
+            });
+
+            inputMinW.addEventListener('input', (e) => {
+                const val = parseInt(e.target.value, 10);
+                this.minWidth = isNaN(val) || val < 0 ? 0 : val;
+                inputMinW.classList.toggle('active', this.minWidth > 0);
+                this.saveFilters();
+                this.renderStreams();
+            });
+
+            inputMinH.addEventListener('input', (e) => {
+                const val = parseInt(e.target.value, 10);
+                this.minHeight = isNaN(val) || val < 0 ? 0 : val;
+                inputMinH.classList.toggle('active', this.minHeight > 0);
+                this.saveFilters();
+                this.renderStreams();
+            });
+
+            inputMinDur.addEventListener('input', (e) => {
+                const val = parseFloat(e.target.value);
+                this.minDuration = isNaN(val) || val < 0 ? 0 : val;
+                inputMinDur.classList.toggle('active', this.minDuration > 0);
+                this.saveFilters();
+                this.renderStreams();
+            });
+        }
+
+        async saveFilters() {
+            try {
+                await chrome.storage.local.set({
+                    m3u8_panel_filters: {
+                        sortBy: this.sortBy,
+                        typeFilter: this.typeFilter,
+                        minWidth: this.minWidth,
+                        minHeight: this.minHeight,
+                        minDuration: this.minDuration
+                    }
+                });
+            } catch (e) {}
+        }
+
+        setMinimized(minimized) {
+            if (this.destroyed || !this.container || !this.pill) return;
+            this.isMinimized = minimized;
+            if (minimized) {
+                this.container.style.display = 'none';
+                this.pill.style.display = 'flex';
+            } else {
+                this.pill.style.display = 'none';
+                this.container.style.display = 'flex';
+            }
+            try {
+                chrome.storage.local.set({ m3u8_panel_minimized: this.isMinimized });
+            } catch (e) {}
+            requestAnimationFrame(() => this.clampToViewport());
+        }
+
+        setPanelVisibility(visible) {
+            if (this.destroyed || !this.host) {
+                return { visible: false, minimized: false };
+            }
+
+            const targetVisible = typeof visible === 'boolean' ? visible : !this.isVisible;
+            if (targetVisible) {
+                this.host.style.display = 'block';
+                this.isVisible = true;
+                this.userManuallyHid = false;
+                this.setMinimized(false);
+                requestAnimationFrame(() => this.clampToViewport());
+            } else {
+                this.host.style.display = 'none';
+                this.isVisible = false;
+                this.userManuallyHid = true;
+            }
+
+            return { visible: this.isVisible, minimized: this.isMinimized };
+        }
+
+        toggleVisibility() {
+            if (this.destroyed || !this.host) return;
+            if (!this.isVisible || this.host.style.display === 'none') {
+                this.setPanelVisibility(true);
+            } else if (this.isMinimized) {
+                this.setMinimized(false);
+            } else {
+                this.setMinimized(true);
+            }
+            requestAnimationFrame(() => this.clampToViewport());
+        }
+
+        attachResizeObserver() {
+            this._onWindowResize = () => {
+                if (this.destroyed) return;
+                if (this._resizeRaf) cancelAnimationFrame(this._resizeRaf);
+                this._resizeRaf = requestAnimationFrame(() => {
+                    this.clampToViewport();
+                });
+            };
+            window.addEventListener('resize', this._onWindowResize, { passive: true });
+        }
+
+        destroy() {
+            this.destroyed = true;
+            this.isVisible = false;
+            this.isDragging = false;
+
+            if (this._resizeRaf) {
+                cancelAnimationFrame(this._resizeRaf);
+                this._resizeRaf = null;
+            }
+            if (this._onWindowResize) {
+                window.removeEventListener('resize', this._onWindowResize);
+                this._onWindowResize = null;
+            }
+            if (this._activePointerMove) {
+                window.removeEventListener('pointermove', this._activePointerMove);
+                this._activePointerMove = null;
+            }
+            if (this._activePointerUp) {
+                window.removeEventListener('pointerup', this._activePointerUp);
+                this._activePointerUp = null;
+            }
+            if (this._onDomMount) {
+                window.removeEventListener('DOMContentLoaded', this._onDomMount);
+                this._onDomMount = null;
+            }
+
+            this.streams = [];
+            this.selectedVariants.clear();
+
+            if (this.host && this.host.parentNode) {
+                this.host.parentNode.removeChild(this.host);
+            }
+            this.host = null;
+            this.shadow = null;
+            this.container = null;
+            this.pill = null;
+        }
+
+        clampToViewport() {
+            if (!this.host || this.host.style.display === 'none') return;
+            const currentRect = this.host.getBoundingClientRect();
+            if (currentRect.width === 0 || currentRect.height === 0) return;
+
+            const margin = 12;
+            const maxLeft = Math.max(margin, window.innerWidth - currentRect.width - margin);
+            const maxTop = Math.max(margin, window.innerHeight - currentRect.height - margin);
+
+            const clampedLeft = Math.max(margin, Math.min(currentRect.left, maxLeft));
+            const clampedTop = Math.max(margin, Math.min(currentRect.top, maxTop));
+
+            if (Math.abs(clampedLeft - currentRect.left) > 1 || Math.abs(clampedTop - currentRect.top) > 1) {
+                this.applyPosition(clampedLeft, clampedTop);
+            }
+        }
+
+        applySavedPosition(savedPos) {
+            if (!savedPos) {
+                this.host.style.left = 'auto';
+                this.host.style.top = 'auto';
+                this.host.style.right = '24px';
+                this.host.style.bottom = '24px';
+                return;
+            }
+
+            const currentWidth = this.host.offsetWidth || (this.isMinimized ? 150 : 400);
+            const currentHeight = this.host.offsetHeight || 200;
+            const margin = 12;
+
+            let left = 0;
+            let top = 0;
+
+            if (savedPos.isRightAnchored) {
+                const rightOffset = savedPos.rightOffset !== undefined ? savedPos.rightOffset : 24;
+                left = window.innerWidth - currentWidth - rightOffset;
+            } else if (savedPos.leftOffset !== undefined) {
+                left = savedPos.leftOffset;
+            } else {
+                left = savedPos.left !== undefined ? savedPos.left : margin;
+            }
+
+            if (savedPos.isBottomAnchored) {
+                const bottomOffset = savedPos.bottomOffset !== undefined ? savedPos.bottomOffset : 24;
+                top = window.innerHeight - currentHeight - bottomOffset;
+            } else if (savedPos.topOffset !== undefined) {
+                top = savedPos.topOffset;
+            } else {
+                top = savedPos.top !== undefined ? savedPos.top : margin;
+            }
+
+            const maxLeft = Math.max(margin, window.innerWidth - currentWidth - margin);
+            const maxTop = Math.max(margin, window.innerHeight - currentHeight - margin);
+
+            left = Math.max(margin, Math.min(left, maxLeft));
+            top = Math.max(margin, Math.min(top, maxTop));
+
+            this.applyPosition(left, top);
+        }
+
+        attachDragEvents() {
+            const dragTargets = [
+                this.shadow.getElementById('drag-header'),
+                this.shadow.getElementById('widget-pill')
+            ];
+
+            const header = this.shadow.getElementById('drag-header');
+            if (header) {
+                // Double-click header resets widget to default bottom-right position
+                header.addEventListener('dblclick', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.applySavedPosition(null);
+                    try {
+                        chrome.storage.local.remove('m3u8_panel_pos');
+                    } catch (err) {}
+                });
+            }
+
+            dragTargets.forEach(target => {
+                if (!target) return;
+
+                target.addEventListener('pointerdown', (e) => {
+                    if (['BUTTON', 'SELECT', 'OPTION', 'INPUT'].includes(e.target.tagName)) return;
+
+                    this.isDragging = true;
+                    this.wasDragging = false;
+                    target.setPointerCapture(e.pointerId);
+
+                    const rect = this.host.getBoundingClientRect();
+                    this.dragStartX = e.clientX;
+                    this.dragStartY = e.clientY;
+                    this.initialLeft = rect.left;
+                    this.initialTop = rect.top;
+
+                    const onPointerMove = (moveEvt) => {
+                        if (!this.isDragging) return;
+                        const deltaX = moveEvt.clientX - this.dragStartX;
+                        const deltaY = moveEvt.clientY - this.dragStartY;
+
+                        if (Math.abs(deltaX) > 3 || Math.abs(deltaY) > 3) {
+                            this.wasDragging = true;
+                        }
+
+                        let newLeft = this.initialLeft + deltaX;
+                        let newTop = this.initialTop + deltaY;
+
+                        const currentWidth = this.host.offsetWidth || (this.isMinimized ? 150 : 400);
+                        const currentHeight = this.host.offsetHeight || 200;
+                        const margin = 12;
+
+                        const maxLeft = Math.max(margin, window.innerWidth - currentWidth - margin);
+                        const maxTop = Math.max(margin, window.innerHeight - currentHeight - margin);
+
+                        newLeft = Math.max(margin, Math.min(newLeft, maxLeft));
+                        newTop = Math.max(margin, Math.min(newTop, maxTop));
+
+                        this.applyPosition(newLeft, newTop);
+                    };
+
+                    const onPointerUp = (upEvt) => {
+                        if (!this.isDragging) return;
+                        this.isDragging = false;
+                        try {
+                            target.releasePointerCapture(upEvt.pointerId);
+                        } catch (err) {}
+                        window.removeEventListener('pointermove', onPointerMove);
+                        window.removeEventListener('pointerup', onPointerUp);
+                        this._activePointerMove = null;
+                        this._activePointerUp = null;
+
+                        const currentRect = this.host.getBoundingClientRect();
+                        const isRightAnchored = (currentRect.left + currentRect.width / 2) > (window.innerWidth / 2);
+                        const isBottomAnchored = (currentRect.top + currentRect.height / 2) > (window.innerHeight / 2);
+
+                        const pos = {
+                            isRightAnchored,
+                            isBottomAnchored,
+                            rightOffset: Math.max(0, window.innerWidth - currentRect.right),
+                            leftOffset: Math.max(0, currentRect.left),
+                            bottomOffset: Math.max(0, window.innerHeight - currentRect.bottom),
+                            topOffset: Math.max(0, currentRect.top),
+                            left: currentRect.left,
+                            top: currentRect.top
+                        };
+
+                        try {
+                            chrome.storage.local.set({ m3u8_panel_pos: pos });
+                        } catch (err) {}
+
+                        setTimeout(() => { this.wasDragging = false; }, 50);
+                    };
+
+                    this._activePointerMove = onPointerMove;
+                    this._activePointerUp = onPointerUp;
+                    window.addEventListener('pointermove', onPointerMove);
+                    window.addEventListener('pointerup', onPointerUp);
+                });
+            });
+        }
+
+        applyPosition(left, top) {
+            this.host.style.right = 'auto';
+            this.host.style.bottom = 'auto';
+            this.host.style.left = `${Math.round(left)}px`;
+            this.host.style.top = `${Math.round(top)}px`;
+        }
+
+        getStreamIdentityKeys(stream, includeMasterVariants = true) {
+            const keys = new Set();
+            if (!stream) return keys;
+            if (stream.masterUrl) keys.add(canonicalUrl(stream.masterUrl));
+            if (Array.isArray(stream.aliases)) {
+                for (const a of stream.aliases) {
+                    if (a) keys.add(a.includes('://') ? canonicalUrl(a) : a.toLowerCase());
+                }
+            }
+            if (Array.isArray(stream.variants) && (!stream.isMaster || includeMasterVariants)) {
+                for (const v of stream.variants) {
+                    if (v?.url && (!stream.isMaster || !v.isAudio || stream.mediaType === 'audio')) {
+                        keys.add(canonicalUrl(v.url));
+                    }
+                }
+            }
+            return keys;
+        }
+
+        deduplicateStreamList(streams) {
+            const out = [];
+            for (const item of streams || []) {
+                if (!item) continue;
+                const matchIdx = out.findIndex(existing => {
+                    if (existing.id && item.id && existing.id === item.id) return true;
+                    if (existing.mediaGroupId && item.mediaGroupId && existing.mediaGroupId === item.mediaGroupId) return true;
+                    const includeVariants = !(existing.isMaster && item.isMaster);
+                    const exKeys = this.getStreamIdentityKeys(existing, includeVariants);
+                    const itemKeys = this.getStreamIdentityKeys(item, includeVariants);
+                    for (const k of itemKeys) {
+                        if (exKeys.has(k)) return true;
+                    }
+                    return false;
+                });
+                if (matchIdx < 0) {
+                    out.push(item);
+                } else {
+                    const existing = out[matchIdx];
+                    const exBytes = existing.variants?.[0]?.estimatedBytes || 0;
+                    const inBytes = item.variants?.[0]?.estimatedBytes || 0;
+                    if ((!existing.isMaster && item.isMaster) || (exBytes === 0 && inBytes > 0)) {
+                        out[matchIdx] = item;
+                    }
+                }
+            }
+            return out;
+        }
+
+        setStreams(streams, options = {}) {
+            if (this.destroyed || !this.host) return;
+            const prevCount = this.streams.length;
+            this.streams = this.deduplicateStreamList(streams);
+            this.renderStreams();
+
+            if (this.streams.length === 0) {
+                this.selectedVariants.clear();
+                return;
+            }
+
+            const shouldAutoShow = options.autoShowPanel !== false;
+            const hasNewStream = this.streams.length > prevCount;
+            if (shouldAutoShow && (hasNewStream || (!this.userManuallyHid && !this.isVisible))) {
+                this.host.style.display = 'block';
+                this.isVisible = true;
+                requestAnimationFrame(() => this.clampToViewport());
+            }
+        }
+
+        addStream(stream) {
+            if (this.destroyed || !this.host || !stream || !stream.id) return;
+
+            const incomingKeys = this.getStreamIdentityKeys(stream);
+            const existingIdx = this.streams.findIndex(s => {
+                if (s.id === stream.id) return true;
+                if (s.mediaGroupId && s.mediaGroupId === stream.mediaGroupId) return true;
+                const sKeys = this.getStreamIdentityKeys(s);
+                for (const k of incomingKeys) {
+                    if (sKeys.has(k)) return true;
+                }
+                return false;
+            });
+
+            if (existingIdx >= 0) {
+                const existing = this.streams[existingIdx];
+                if (existing.duration > 0 && (!stream.duration || stream.duration === 0)) {
+                    existing.masterUrl = stream.masterUrl;
+                    if (existing.variants[0] && stream.variants[0]) {
+                        existing.variants[0].url = stream.variants[0].url;
+                    }
+                } else if (stream.isMaster || !existing.isMaster || (stream.duration > 0 && (!existing.duration || existing.duration === 0))) {
+                    this.streams[existingIdx] = stream;
+                }
+            } else {
+                this.streams.push(stream);
+            }
+
+            this.streams = this.deduplicateStreamList(this.streams);
+            this.renderStreams();
+
+            this.host.style.display = 'block';
+            this.isVisible = true;
+        }
+
+        formatDuration(seconds) {
+            if (typeof seconds !== 'number' || isNaN(seconds) || seconds < 0) return 'Unknown';
+            const totalSecs = Math.round(seconds);
+            const hrs = Math.floor(totalSecs / 3600);
+            const mins = Math.floor((totalSecs % 3600) / 60);
+            const secs = totalSecs % 60;
+            const pad = (n) => String(n).padStart(2, '0');
+            if (hrs > 0) return `${pad(hrs)}:${pad(mins)}:${pad(secs)}`;
+            return `${pad(mins)}:${pad(secs)}`;
+        }
+
+        formatFileSize(bytes) {
+            if (typeof bytes !== 'number' || isNaN(bytes) || bytes <= 0) return 'Unknown size';
+            if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+            if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+            return `${Math.round(bytes / 1024)} KB`;
+        }
+
+        updateVideoResolution(resolution, duration, src) {
+            if (this.destroyed || !this.host) return;
+            const hasExplicitHttpSrc = typeof src === 'string' && /^https?:\/\//i.test(src);
+            const srcC = hasExplicitHttpSrc ? canonicalUrl(src) : '';
+            const hlsStreams = this.streams.filter(item => item.isHls !== false);
+            const hasOtherHlsDurationMatch = !hasExplicitHttpSrc && duration > 0 && hlsStreams.some(
+                item => item.duration > 0 && Math.abs(item.duration - duration) <= 3
+            );
+            const unassignedHlsCount = !hasExplicitHttpSrc
+                ? hlsStreams.filter(item => (!item.duration || item.duration === 0) || item.variants.some(v => !v.resolution || v.resolution === 'Direct Stream' || v.resolution.includes('~'))).length
+                : 0;
+            let updated = false;
+
+            for (const s of this.streams) {
+                const keys = this.getStreamIdentityKeys(s, true);
+                const srcMatch = hasExplicitHttpSrc && (
+                    s.masterUrl === src ||
+                    (srcC && keys.has(srcC))
+                );
+
+                let shouldUpdate = false;
+                if (hasExplicitHttpSrc) {
+                    shouldUpdate = srcMatch;
+                } else if (s.isHls !== false) {
+                    const hasKnownMismatch = duration > 0 && s.duration > 0 && Math.abs(s.duration - duration) > 3;
+                    if (!hasKnownMismatch) {
+                        const durationMatch = duration > 0 && s.duration > 0 && Math.abs(s.duration - duration) <= 3;
+                        const singleHlsStream = hlsStreams.length === 1 && !s.isMaster;
+                        const isUnassigned = (!s.duration || s.duration === 0) || s.variants.some(v => !v.resolution || v.resolution === 'Direct Stream' || v.resolution.includes('~'));
+                        shouldUpdate = durationMatch || singleHlsStream || (!hasOtherHlsDurationMatch && unassignedHlsCount === 1 && isUnassigned);
+                    }
+                }
+
+                if (shouldUpdate) {
+                    if ((!s.duration || s.duration === 0) && duration > 0) {
+                        s.duration = duration;
+                        s.formattedDuration = this.formatDuration(duration);
+                        updated = true;
+                    }
+                    s.variants.forEach(v => {
+                        if (!v.isAudio && (!v.resolution || v.resolution.includes('~') || v.resolution === 'Direct Stream')) {
+                            v.resolution = resolution;
+                            v.resolutionLabel = resolution;
+                            if ((!v.duration || v.duration === 0) && duration > 0) {
+                                v.duration = duration;
+                                v.formattedDuration = this.formatDuration(duration);
+                            }
+                            const activeDur = v.duration || duration || s.duration;
+                            if (activeDur > 0) {
+                                if (s.isHls === false && v.estimatedBytes > 0) {
+                                    v.bandwidth = Math.round((v.estimatedBytes * 8) / activeDur);
+                                } else {
+                                    let standardBps = 1_600_000;
+                                    if (resolution.includes('2160')) standardBps = 12_000_000;
+                                    else if (resolution.includes('1440')) standardBps = 6_000_000;
+                                    else if (resolution.includes('1080')) standardBps = 3_200_000;
+                                    else if (resolution.includes('720')) standardBps = 1_800_000;
+                                    else if (resolution.includes('480')) standardBps = 800_000;
+                                    else if (resolution.includes('360')) standardBps = 450_000;
+
+                                    if (!v.bandwidth || v.bandwidth < standardBps * 0.45) {
+                                        v.bandwidth = standardBps;
+                                    }
+                                    v.estimatedBytes = Math.round((v.bandwidth / 8) * activeDur);
+                                    v.formattedSize = this.formatFileSize(v.estimatedBytes);
+                                }
+                            }
+                            updated = true;
+                        }
+                    });
+                }
+            }
+            if (updated) {
+                this.renderStreams();
+            }
+        }
+
+        getVariantDimensions(variant) {
+            if (!variant) return null;
+            if (variant.resolution) {
+                const match = variant.resolution.match(/^(\d+)x(\d+)$/i);
+                if (match) {
+                    return { w: parseInt(match[1], 10), h: parseInt(match[2], 10) };
+                }
+            }
+            if (variant.resolutionLabel) {
+                const dimMatch = variant.resolutionLabel.match(/^(\d+)x(\d+)$/i);
+                if (dimMatch) {
+                    return { w: parseInt(dimMatch[1], 10), h: parseInt(dimMatch[2], 10) };
+                }
+                const pMatch = variant.resolutionLabel.match(/(\d+)p/i);
+                if (pMatch) {
+                    const h = parseInt(pMatch[1], 10);
+                    const w = Math.round((h * 16) / 9);
+                    return { w, h };
+                }
+            }
+            return null;
+        }
+
+        matchesResolution(variant) {
+            if (!this.minWidth && !this.minHeight) return true;
+            if (variant.isAudio) return true;
+
+            const dims = this.getVariantDimensions(variant);
+            if (!dims) {
+                return !(this.minWidth > 0 && this.minHeight > 0);
+            }
+
+            const { w, h } = dims;
+            const minW = this.minWidth || 0;
+            const minH = this.minHeight || 0;
+
+            const direct = (!minW || w >= minW) && (!minH || h >= minH);
+            const rotated = (!minW || h >= minW) && (!minH || w >= minH);
+
+            return direct || rotated;
+        }
+
+        getProcessedStreams() {
+            let list = [...this.streams];
+
+            if (this.typeFilter === 'video') {
+                list = list.filter(s => s.mediaType !== 'audio');
+            } else if (this.typeFilter === 'audio') {
+                list = list.filter(s => s.mediaType === 'audio');
+            }
+
+            if (this.minDuration > 0) {
+                list = list.filter(s => s.isLive || (s.duration || 0) >= this.minDuration);
+            }
+
+            if (this.minWidth > 0 || this.minHeight > 0) {
+                list = list.filter(s => {
+                    if (s.mediaType === 'audio') return true;
+                    return s.variants.some(v => this.matchesResolution(v));
+                });
+            }
+
+            list.sort((a, b) => {
+                if (this.sortBy === 'duration_desc') {
+                    return (b.duration || 0) - (a.duration || 0);
+                }
+                if (this.sortBy === 'duration_asc') {
+                    return (a.duration || 0) - (b.duration || 0);
+                }
+                if (this.sortBy === 'size_desc') {
+                    const maxBytesA = Math.max(...a.variants.map(v => v.estimatedBytes || 0), 0);
+                    const maxBytesB = Math.max(...b.variants.map(v => v.estimatedBytes || 0), 0);
+                    return maxBytesB - maxBytesA;
+                }
+                if (this.sortBy === 'res_desc') {
+                    const getResScore = (s) => Math.max(...s.variants.map(v => {
+                        const dims = this.getVariantDimensions(v);
+                        return dims ? Math.max(dims.w, dims.h) : 0;
+                    }), 0);
+                    return getResScore(b) - getResScore(a);
+                }
+                return (b.discoveredAt || 0) - (a.discoveredAt || 0);
+            });
+
+            return list;
+        }
+
+        renderStreams() {
+            const streamCountBadge = this.shadow.getElementById('stream-count-badge');
+            const pillCount = this.shadow.getElementById('pill-count');
+            const listContainer = this.shadow.getElementById('stream-list-container');
+
+            if (streamCountBadge) streamCountBadge.textContent = String(this.streams.length);
+            if (pillCount) pillCount.textContent = String(this.streams.length);
+
+            if (!listContainer) return;
+
+            const processed = this.getProcessedStreams();
+
+            if (processed.length === 0) {
+                if (this.streams.length === 0) {
+                    listContainer.innerHTML = `<div class="empty-state">No video or .m3u8 media detected on this page yet.</div>`;
+                } else {
+                    listContainer.innerHTML = `<div class="empty-state">No media matches current filters (${this.streams.length} detected). Try clearing or adjusting Min W / H / Dur.</div>`;
+                }
+                return;
+            }
+
+            listContainer.innerHTML = '';
+
+            processed.forEach((stream, index) => {
+                const card = this.createMediaCard(stream, index);
+                listContainer.appendChild(card);
+            });
+        }
+
+        createMediaCard(stream, index) {
+            const card = document.createElement('div');
+            card.className = 'media-card';
+            card.dataset.id = stream.id;
+
+            let selectedIdx;
+            const savedKey = this.selectedVariants.get(stream.id);
+            if (typeof savedKey === 'string') {
+                const byUrlIdx = stream.variants.findIndex(v => v?.url && canonicalUrl(v.url) === savedKey);
+                if (byUrlIdx >= 0) selectedIdx = byUrlIdx;
+            }
+            if (selectedIdx === undefined) {
+                const firstVideoIdx = stream.variants.findIndex(v => !v.isAudio);
+                selectedIdx = firstVideoIdx >= 0 ? firstVideoIdx : 0;
+
+                if (this.minWidth > 0 || this.minHeight > 0) {
+                    const matchIdx = stream.variants.findIndex(v => !v.isAudio && this.matchesResolution(v));
+                    if (matchIdx >= 0) selectedIdx = matchIdx;
+                }
+            }
+
+            const activeVariant = stream.variants[selectedIdx] || stream.variants[0];
+            const hasVideoVariants = stream.variants.some(v => !v.isAudio);
+            const isAudioCard = !hasVideoVariants;
+            const icon = isAudioCard ? '🎵' : '🎬';
+            const itemNumber = index + 1;
+            const mediaLabel = isAudioCard ? `Audio #${itemNumber}` : `Video #${itemNumber}`;
+
+            const videoVariants = stream.variants.map((v, i) => ({ v, i })).filter(item => !item.v.isAudio);
+            const audioVariants = stream.variants.map((v, i) => ({ v, i })).filter(item => item.v.isAudio);
+            const orderedVariants = [...videoVariants, ...audioVariants];
+
+            const activeRes = activeVariant?.resolution || activeVariant?.resolutionLabel;
+            const showResBadge = activeRes && !activeRes.startsWith('Audio');
+            const resBadgeText = showResBadge ? activeRes : (stream.isMaster ? 'Multi-res' : '');
+            const formatBadge = stream.mediaFormat || (stream.isHls === false ? (isAudioCard ? 'AUDIO' : 'VIDEO') : 'M3U8');
+            const kindLabel = stream.isMaster
+                ? 'Master (Multi-quality)'
+                : (stream.isHls === false
+                    ? (isAudioCard ? `${formatBadge} Audio` : `${formatBadge} Video`)
+                    : (isAudioCard ? 'Audio Stream' : 'Direct Stream'));
+            const copyButtonText = `📋 Copy ${formatBadge}`;
+
+            card.innerHTML = `
+                <div class="card-header">
+                    <span class="media-type-icon">${icon}</span>
+                    <div class="media-info">
+                        <span class="media-title">${escapeHtml(mediaLabel)}</span>
+                        <span class="media-subtext" title="${escapeHtml(stream.masterUrl)}">${escapeHtml(stream.origin)} • ${escapeHtml(kindLabel)}</span>
+                        <div class="media-badges">
+                            ${stream.isLive ? '<span class="badge badge-live">LIVE</span>' : ''}
+                            ${stream.duration > 0 ? `<span class="badge badge-duration">⏱ ${escapeHtml(stream.formattedDuration)}</span>` : ''}
+                            ${activeVariant?.formattedSize && activeVariant.formattedSize !== 'Unknown size' ? `<span class="badge badge-size" id="size-badge-${escapeHtml(stream.id)}">💾 ${escapeHtml(activeVariant.formattedSize)}</span>` : ''}
+                            ${resBadgeText ? `<span class="badge badge-format" id="res-badge-${escapeHtml(stream.id)}">${escapeHtml(resBadgeText)}</span>` : ''}
+                        </div>
+                    </div>
+                </div>
+
+                <div class="variant-chips" id="chips-${escapeHtml(stream.id)}">
+                    ${orderedVariants.map(({ v, i }) => {
+                        const isAudioChip = v.isAudio;
+                        const label = isAudioChip
+                            ? `🎵 ${v.resolutionLabel || 'Audio'}`
+                            : (v.resolution || v.resolutionLabel || `Quality ${i + 1}`);
+                        const sizePart = v.formattedSize && v.formattedSize !== 'Unknown size' ? ` · ${v.formattedSize}` : '';
+                        return `
+                            <button class="variant-chip ${isAudioChip ? 'chip-audio' : ''} ${i === selectedIdx ? 'active' : ''}" data-idx="${i}" title="${escapeHtml(v.url)}">
+                                ${escapeHtml(label)}${escapeHtml(sizePart)}
+                            </button>
+                        `;
+                    }).join('')}
+                </div>
+
+                <div class="card-actions">
+                    <button class="btn-copy-primary" id="btn-copy-${escapeHtml(stream.id)}">
+                        <span>${escapeHtml(copyButtonText)}</span>
+                    </button>
+                    ${stream.isMaster ? `
+                        <button class="btn-copy-secondary" id="btn-copy-master-${escapeHtml(stream.id)}" title="Copy master adaptive playlist URL (synced audio & video)">
+                            Copy Master
+                        </button>
+                    ` : (stream.isHls === false ? `
+                        <button class="btn-copy-secondary" id="btn-open-${escapeHtml(stream.id)}" title="Open direct media URL in a new tab">
+                            ↗ Open
+                        </button>
+                    ` : '')}
+                </div>
+            `;
+
+            const chipsContainer = card.querySelector(`#chips-${stream.id}`);
+            chipsContainer.querySelectorAll('.variant-chip').forEach(chip => {
+                chip.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    const idx = parseInt(chip.dataset.idx, 10);
+                    const newVariant = stream.variants[idx];
+                    if (newVariant?.url) {
+                        this.selectedVariants.set(stream.id, canonicalUrl(newVariant.url));
+                    }
+
+                    chipsContainer.querySelectorAll('.variant-chip').forEach(c => c.classList.remove('active'));
+                    chip.classList.add('active');
+
+                    const sizeBadge = card.querySelector(`#size-badge-${stream.id}`);
+                    if (sizeBadge && newVariant?.formattedSize && newVariant.formattedSize !== 'Unknown size') {
+                        sizeBadge.textContent = `💾 ${newVariant.formattedSize}`;
+                    }
+
+                    const resBadge = card.querySelector(`#res-badge-${stream.id}`);
+                    if (resBadge) {
+                        const newRes = newVariant?.resolution || newVariant?.resolutionLabel;
+                        if (newRes && !newRes.startsWith('Audio')) {
+                            resBadge.textContent = newRes;
+                        }
+                    }
+                });
+            });
+
+            const getActiveVariantUrl = () => {
+                const activeChip = chipsContainer.querySelector('.variant-chip.active');
+                const chipIdx = activeChip ? parseInt(activeChip.dataset.idx, 10) : NaN;
+                const activeIdx = !Number.isNaN(chipIdx) ? chipIdx : selectedIdx;
+                return stream.variants[activeIdx]?.url || stream.masterUrl;
+            };
+
+            const btnCopy = card.querySelector(`#btn-copy-${stream.id}`);
+            btnCopy.addEventListener('click', async (e) => {
+                e.stopPropagation();
+                const targetUrl = getActiveVariantUrl();
+
+                try {
+                    await navigator.clipboard.writeText(targetUrl);
+                } catch (err) {
+                    const ta = document.createElement('textarea');
+                    ta.value = targetUrl;
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    document.body.removeChild(ta);
+                }
+
+                btnCopy.classList.add('copied');
+                btnCopy.innerHTML = `<span>✓ Copied!</span>`;
+
+                setTimeout(() => {
+                    btnCopy.classList.remove('copied');
+                    btnCopy.innerHTML = `<span>${escapeHtml(copyButtonText)}</span>`;
+                }, 2000);
+            });
+
+            const btnOpen = card.querySelector(`#btn-open-${stream.id}`);
+            if (btnOpen) {
+                btnOpen.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    const targetUrl = getActiveVariantUrl();
+                    if (targetUrl) {
+                        window.open(targetUrl, '_blank', 'noopener');
+                    }
+                });
+            }
+
+            const btnCopyMaster = card.querySelector(`#btn-copy-master-${stream.id}`);
+            if (btnCopyMaster) {
+                btnCopyMaster.addEventListener('click', async (e) => {
+                    e.stopPropagation();
+                    try {
+                        await navigator.clipboard.writeText(stream.masterUrl);
+                    } catch (err) {
+                        const ta = document.createElement('textarea');
+                        ta.value = stream.masterUrl;
+                        document.body.appendChild(ta);
+                        ta.select();
+                        document.execCommand('copy');
+                        document.body.removeChild(ta);
+                    }
+                    btnCopyMaster.textContent = 'Copied!';
+                    setTimeout(() => {
+                        btnCopyMaster.textContent = 'Copy Master';
+                    }, 2000);
+                });
+            }
+
+            return card;
+        }
+    }
+
+    const isTopFrame = window === window.top;
+    let panel = null;
+    let domObserver = null;
+    let mutationRaf = null;
+    let isDestroyed = false;
+    const sentMediaUrls = new Set();
+
+    function isIgnoredSrc(src) {
+        if (!src || typeof src !== 'string') return true;
+        const trimmed = src.trim();
+        if (!trimmed) return true;
+        if (/^(blob:|data:|mediastream:|about:|javascript:)/i.test(trimmed)) return true;
+        try {
+            const parsed = new URL(trimmed, window.location.href);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return true;
+            if (/\.(ts|m4s|m4f|vtt|srt|webvtt|key|png|jpe?g|gif|webp|svg|ico)$/i.test(parsed.pathname)) {
+                return true;
+            }
+            return false;
+        } catch (e) {
+            return true;
+        }
+    }
+
+    function inspectMediaElements() {
+        if (isDestroyed) return;
+        const mediaNodes = document.querySelectorAll('video, audio, source');
+        mediaNodes.forEach(node => {
+            const parentMedia = node.tagName === 'SOURCE' ? node.closest('video, audio') : node;
+            const mediaHint = parentMedia && parentMedia.tagName === 'AUDIO' ? 'audio' : 'video';
+            const candidates = [node.currentSrc, node.src, node.getAttribute('src')];
+
+            for (const rawSrc of candidates) {
+                if (isIgnoredSrc(rawSrc)) continue;
+                try {
+                    const absoluteUrl = new URL(rawSrc, window.location.href).href;
+                    const key = canonicalUrl(absoluteUrl);
+                    if (sentMediaUrls.has(key)) continue;
+                    sentMediaUrls.add(key);
+
+                    const duration = parentMedia && Number.isFinite(parentMedia.duration) && parentMedia.duration > 0
+                        ? parentMedia.duration
+                        : 0;
+                    const resolution = parentMedia && parentMedia.videoWidth > 0 && parentMedia.videoHeight > 0
+                        ? `${parentMedia.videoWidth}x${parentMedia.videoHeight}`
+                        : '';
+
+                    chrome.runtime.sendMessage({
+                        type: 'INSPECT_URL',
+                        url: absoluteUrl,
+                        mediaHint,
+                        duration,
+                        resolution
+                    });
+                } catch (e) {}
+            }
+        });
+    }
+
+    // Inspect live playing <video> elements to capture exact decoded pixel dimensions
+    function inspectVideoResolutions() {
+        if (isDestroyed) return;
+        inspectMediaElements();
+        const videoNodes = document.querySelectorAll('video');
+        videoNodes.forEach(v => {
+            if (v.videoWidth > 0 && v.videoHeight > 0) {
+                const resolution = `${v.videoWidth}x${v.videoHeight}`;
+                const duration = v.duration || 0;
+                const src = v.currentSrc || v.src || '';
+
+                if (panel) {
+                    panel.updateVideoResolution(resolution, duration, src);
+                }
+
+                try {
+                    chrome.runtime.sendMessage({
+                        type: 'VIDEO_RESOLUTION_DETECTED',
+                        resolution,
+                        duration,
+                        src
+                    });
+                } catch (e) {}
+            }
+        });
+    }
+
+    function onDomContentLoaded() {
+        if (isDestroyed || !document.body || !domObserver) return;
+        domObserver.observe(document.body, { childList: true, subtree: true });
+        inspectMediaElements();
+        inspectVideoResolutions();
+    }
+
+    function teardownSniffer() {
+        if (isDestroyed) return;
+        isDestroyed = true;
+
+        if (mutationRaf) {
+            cancelAnimationFrame(mutationRaf);
+            mutationRaf = null;
+        }
+        if (domObserver) {
+            domObserver.disconnect();
+            domObserver = null;
+        }
+
+        document.removeEventListener('loadedmetadata', inspectVideoResolutions, true);
+        document.removeEventListener('playing', inspectVideoResolutions, true);
+        document.removeEventListener('resize', inspectVideoResolutions, true);
+        window.removeEventListener('DOMContentLoaded', onDomContentLoaded);
+        chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+
+        if (panel) {
+            panel.destroy();
+            panel = null;
+        }
+        sentMediaUrls.clear();
+
+        const strayHost = document.getElementById('m3u8-sniffer-host');
+        if (strayHost) {
+            strayHost.remove();
+        }
+
+        window.__M3U8_SNIFFER_INITIALIZED__ = false;
+    }
+
+    function onRuntimeMessage(message, sender, sendResponse) {
+        if (message.type === 'TEARDOWN_SNIFFER') {
+            teardownSniffer();
+            return;
+        }
+
+        if (isDestroyed) return;
+
+        if (message.type === 'PING_SNIFFER') {
+            sendResponse({ alive: true });
+            return;
+        }
+
+        if (message.type === 'RESCAN_MEDIA') {
+            sentMediaUrls.clear();
+            inspectMediaElements();
+            inspectVideoResolutions();
+            sendResponse({ success: true });
+            return;
+        }
+
+        if (panel) {
+            if (message.type === 'STREAMS_UPDATED' && Array.isArray(message.streams)) {
+                panel.setStreams(message.streams, { autoShowPanel: message.autoShowPanel });
+            } else if (message.type === 'STREAM_DETECTED' && message.stream) {
+                panel.addStream(message.stream);
+            } else if (message.type === 'TOGGLE_PANEL') {
+                panel.toggleVisibility();
+            } else if (message.type === 'SET_PANEL_VISIBILITY') {
+                const status = panel.setPanelVisibility(message.visible);
+                sendResponse(status);
+            } else if (message.type === 'GET_PANEL_STATUS') {
+                sendResponse({
+                    visible: !!panel.isVisible,
+                    minimized: !!panel.isMinimized
+                });
+            }
+        }
+    }
+
+    async function bootstrap() {
+        chrome.runtime.onMessage.addListener(onRuntimeMessage);
+
+        let state = null;
+        try {
+            state = await chrome.runtime.sendMessage({
+                type: isTopFrame ? 'GET_TAB_STREAMS' : 'GET_SNIFFER_STATE'
+            });
+        } catch (e) {
+            chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+            window.__M3U8_SNIFFER_INITIALIZED__ = false;
+            return;
+        }
+
+        // Check "am I on?" first — if off (or destroyed while awaiting), do absolutely nothing
+        if (isDestroyed || !state || !state.active) {
+            chrome.runtime.onMessage.removeListener(onRuntimeMessage);
+            window.__M3U8_SNIFFER_INITIALIZED__ = false;
+            return;
+        }
+
+        if (isTopFrame) {
+            panel = new M3U8Panel();
+            await panel.init();
+            if (isDestroyed) return;
+
+            if (Array.isArray(state.streams) && state.streams.length > 0) {
+                panel.setStreams(state.streams, { autoShowPanel: state.autoShowPanel });
+            }
+        }
+
+        document.addEventListener('loadedmetadata', inspectVideoResolutions, true);
+        document.addEventListener('playing', inspectVideoResolutions, true);
+        document.addEventListener('resize', inspectVideoResolutions, true);
+
+        domObserver = new MutationObserver(() => {
+            if (isDestroyed || mutationRaf) return;
+            mutationRaf = requestAnimationFrame(() => {
+                mutationRaf = null;
+                inspectVideoResolutions();
+            });
+        });
+
+        if (document.body) {
+            domObserver.observe(document.body, { childList: true, subtree: true });
+            inspectMediaElements();
+            inspectVideoResolutions();
+        } else {
+            window.addEventListener('DOMContentLoaded', onDomContentLoaded, { once: true });
+        }
+    }
+
+    bootstrap();
+
+})();

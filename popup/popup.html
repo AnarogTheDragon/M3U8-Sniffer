@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>M3U8 Sniffer</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="popup-shell" id="popup-shell">
+    <header class="site-header">
+      <div class="header-identity">
+        <span class="status-dot" id="header-status-dot" aria-hidden="true"></span>
+        <h1 class="site-title" id="site-title" title="Current website">Loading…</h1>
+      </div>
+    </header>
+
+    <main id="main-view" class="main-view">
+      <section class="hero-section" aria-labelledby="power-heading">
+        <h2 id="power-heading" class="visually-hidden">Sniffer power</h2>
+
+        <label class="hero-switch-wrap" for="global-toggle">
+          <input
+            type="checkbox"
+            id="global-toggle"
+            class="hero-switch-input"
+            switch
+            role="switch"
+            aria-describedby="power-status-text power-status-hint"
+          >
+          <span class="hero-switch-track" aria-hidden="true">
+            <span class="hero-switch-segments">
+              <span class="seg-label seg-off">OFF</span>
+              <span class="seg-label seg-on">ON</span>
+            </span>
+            <span class="hero-switch-thumb"></span>
+          </span>
+        </label>
+
+        <div class="power-readout">
+          <span class="readout-label">sniffer mode</span>
+          <span class="readout-value" id="power-status-text">Checking…</span>
+          <span class="readout-hint" id="power-status-hint"></span>
+        </div>
+      </section>
+
+      <div class="reload-banner" id="reload-banner" hidden>
+        <p class="reload-banner-text">Turned on mid-page. Reload to catch streams loaded earlier.</p>
+        <button type="button" class="btn-reload-accent" id="btn-reload-banner">
+          <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+          <span>Reload page</span>
+        </button>
+      </div>
+
+      <section class="site-section" aria-labelledby="site-section-heading">
+        <div class="section-header-row">
+          <h2 id="site-section-heading" class="section-heading">On this website</h2>
+          <span class="streams-pill" id="streams-pill" hidden>0 found</span>
+        </div>
+
+        <div class="site-toggle-row" id="site-toggle-row">
+          <label class="site-toggle-label" for="site-toggle">
+            <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"/>
+              <path d="M2 12h20"/>
+              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+            </svg>
+            <span class="site-toggle-text">
+              <span class="site-toggle-title" id="site-toggle-title">Active on this site</span>
+              <span class="site-toggle-sub" id="site-toggle-sub">Checking page…</span>
+            </span>
+          </label>
+          <input
+            type="checkbox"
+            id="site-toggle"
+            class="mini-switch"
+            switch
+            role="switch"
+          >
+        </div>
+
+        <div class="action-list">
+          <button type="button" class="action-btn" id="btn-toggle-panel">
+            <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="16" rx="2"/>
+              <path d="M9 4v16"/>
+            </svg>
+            <span id="btn-toggle-panel-label">Show floating panel</span>
+          </button>
+
+          <button type="button" class="action-btn" id="btn-reload-page">
+            <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+              <polyline points="21 3 21 9 15 9"/>
+            </svg>
+            <span>Reload page &amp; rescan</span>
+          </button>
+
+          <button type="button" class="action-btn" id="btn-clear-streams">
+            <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"/>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+              <path d="M10 11v6"/>
+              <path d="M14 11v6"/>
+            </svg>
+            <span id="btn-clear-label">Clear detected streams</span>
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <section id="settings-view" class="settings-view" aria-labelledby="settings-heading" hidden>
+      <div class="settings-topbar">
+        <button type="button" class="btn-back" id="btn-back-main">
+          <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 18 9 12 15 6"/>
+          </svg>
+          <span>Back</span>
+        </button>
+        <h2 id="settings-heading" class="settings-title">Settings</h2>
+      </div>
+
+      <div class="setting-row">
+        <label class="setting-label" for="auto-show-toggle">
+          <span class="setting-name">Auto-open floating panel</span>
+          <span class="setting-desc">Show on-page panel when a stream is found</span>
+        </label>
+        <input
+          type="checkbox"
+          id="auto-show-toggle"
+          class="mini-switch"
+          switch
+          role="switch"
+        >
+      </div>
+
+      <div class="disabled-sites-block">
+        <div class="disabled-sites-header">
+          <h3 class="disabled-sites-heading">Paused websites</h3>
+          <button type="button" class="btn-link-clear" id="btn-clear-disabled-sites" hidden>Clear all</button>
+        </div>
+        <ul class="disabled-sites-list" id="disabled-sites-list"></ul>
+        <p class="disabled-empty" id="disabled-empty">No paused websites.</p>
+      </div>
+    </section>
+
+    <footer class="popup-footer">
+      <span class="footer-meta" id="footer-meta">M3U8 Sniffer v2.2.0</span>
+      <button
+        type="button"
+        class="btn-settings"
+        id="btn-settings"
+        aria-label="Open settings"
+        aria-expanded="false"
+      >
+        <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+      </button>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

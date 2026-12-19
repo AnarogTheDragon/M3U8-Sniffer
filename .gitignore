@@ -1,0 +1,15 @@
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/
+.idea/
+
+# Build & release artifacts
+*.zip
+dist/
+build/
+
+# Legacy standalone userscript scratch file
+M3U8 Link Sniffer-2.0.txt
