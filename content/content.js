@@ -55,6 +55,35 @@
         }
     }
 
+    function isYouTubeHostname(hostname = '') {
+        const host = String(hostname || '').toLowerCase();
+        return host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com';
+    }
+
+    function getYouTubePageInfo(rawUrl = window.location.href) {
+        try {
+            const parsed = new URL(rawUrl, window.location.href);
+            if (!isYouTubeHostname(parsed.hostname)) {
+                return { isYouTube: false, isVideoPage: false, videoId: '' };
+            }
+            const path = parsed.pathname || '/';
+            let videoId = '';
+            if (path === '/watch' || path === '/watch/') {
+                videoId = (parsed.searchParams.get('v') || '').trim();
+            } else {
+                const match = path.match(/^\/(shorts|live)\/([A-Za-z0-9_-]{6,})/);
+                if (match) videoId = match[2];
+            }
+            return {
+                isYouTube: true,
+                isVideoPage: Boolean(videoId),
+                videoId
+            };
+        } catch (e) {
+            return { isYouTube: false, isVideoPage: false, videoId: '' };
+        }
+    }
+
     function escapeHtml(str) {
         return String(str ?? '')
             .replace(/&/g, '&amp;')
@@ -76,6 +105,8 @@
             this.isVisible = false;
             this.userManuallyHid = false;
             this.destroyed = false;
+            this.avdOnline = null;
+            this.avdEnabled = false;
 
             this.sortBy = 'newest';
             this.typeFilter = 'all';
@@ -95,6 +126,8 @@
             this._activePointerMove = null;
             this._activePointerUp = null;
             this._onDomMount = null;
+            this._avdPageResetTimer = null;
+            this._avdCardResetTimers = new Set();
         }
 
         async init() {
@@ -199,10 +232,11 @@
                     .widget-header {
                         background: #1a1c23;
                         border-bottom: 1px solid #2d3139;
-                        padding: 10px 14px;
+                        padding: 8px 12px;
                         display: flex;
                         align-items: center;
                         justify-content: space-between;
+                        gap: 8px;
                         cursor: grab;
                     }
                     .widget-header:active {
@@ -211,17 +245,22 @@
                     .header-title-group {
                         display: flex;
                         align-items: center;
-                        gap: 8px;
+                        gap: 7px;
+                        min-width: 0;
+                        flex: 1;
                     }
                     .drag-handle {
                         color: #64748b;
                         font-size: 14px;
                         display: flex;
                         align-items: center;
+                        flex-shrink: 0;
                     }
                     .header-title {
                         font-weight: 700;
                         font-size: 13px;
+                        white-space: nowrap;
+                        flex-shrink: 0;
                         background: linear-gradient(135deg, #a5b4fc 0%, #c084fc 100%);
                         -webkit-background-clip: text;
                         -webkit-text-fill-color: transparent;
@@ -234,11 +273,13 @@
                         padding: 2px 7px;
                         border-radius: 10px;
                         border: 1px solid #4338ca;
+                        flex-shrink: 0;
                     }
                     .header-actions {
                         display: flex;
                         align-items: center;
-                        gap: 6px;
+                        gap: 4px;
+                        flex-shrink: 0;
                     }
                     .hdr-btn {
                         background: transparent;
@@ -260,12 +301,12 @@
                     }
 
                     .widget-toolbar {
-                        padding: 8px 12px;
+                        padding: 7px 10px;
                         background: #16181f;
                         border-bottom: 1px solid #262932;
                         display: flex;
                         flex-direction: column;
-                        gap: 6px;
+                        gap: 5px;
                     }
                     .toolbar-row {
                         display: flex;
@@ -341,12 +382,12 @@
                     }
 
                     .stream-list {
-                        padding: 10px 12px;
-                        max-height: 400px;
+                        padding: 8px 10px;
+                        max-height: 440px;
                         overflow-y: auto;
                         display: flex;
                         flex-direction: column;
-                        gap: 10px;
+                        gap: 7px;
                     }
                     .stream-list::-webkit-scrollbar {
                         width: 5px;
@@ -370,10 +411,10 @@
                         background: #1c1e26;
                         border: 1px solid #2d313d;
                         border-radius: 8px;
-                        padding: 10px;
+                        padding: 8px 10px;
                         display: flex;
                         flex-direction: column;
-                        gap: 8px;
+                        gap: 6px;
                         transition: border-color 0.15s;
                     }
                     .media-card:hover {
@@ -384,31 +425,38 @@
                         display: flex;
                         align-items: flex-start;
                         justify-content: space-between;
-                        gap: 8px;
+                        gap: 7px;
                     }
                     .media-type-icon {
-                        font-size: 15px;
-                        line-height: 1;
-                        padding-top: 2px;
+                        font-size: 14px;
+                        line-height: 1.25;
+                        flex-shrink: 0;
                     }
                     .media-info {
                         flex: 1;
+                        min-width: 0;
                         display: flex;
                         flex-direction: column;
                         gap: 3px;
-                        overflow: hidden;
+                    }
+                    .media-title-row {
+                        display: flex;
+                        align-items: baseline;
+                        gap: 6px;
+                        min-width: 0;
                     }
                     .media-title {
                         font-weight: 700;
                         color: #f8fafc;
                         font-size: 12px;
+                        flex-shrink: 0;
                         white-space: nowrap;
-                        overflow: hidden;
-                        text-overflow: ellipsis;
                     }
                     .media-subtext {
                         font-size: 11px;
                         color: #94a3b8;
+                        flex: 1;
+                        min-width: 0;
                         white-space: nowrap;
                         overflow: hidden;
                         text-overflow: ellipsis;
@@ -416,13 +464,13 @@
                     .media-badges {
                         display: flex;
                         align-items: center;
-                        gap: 6px;
+                        gap: 5px;
                         flex-wrap: wrap;
-                        margin-top: 2px;
+                        margin-top: 1px;
                     }
                     .badge {
-                        font-size: 11px;
-                        padding: 1px 6px;
+                        font-size: 10.5px;
+                        padding: 1px 5px;
                         border-radius: 4px;
                         font-weight: 600;
                     }
@@ -486,11 +534,13 @@
                     .card-actions {
                         display: flex;
                         align-items: center;
+                        flex-wrap: nowrap;
                         gap: 6px;
-                        margin-top: 2px;
+                        margin-top: 1px;
                     }
                     .btn-copy-primary {
                         flex: 1;
+                        min-width: 0;
                         background: #4f46e5;
                         color: #ffffff;
                         border: none;
@@ -498,12 +548,20 @@
                         padding: 6px 10px;
                         font-size: 12px;
                         font-weight: 600;
+                        white-space: nowrap;
+                        overflow: hidden;
+                        text-overflow: ellipsis;
                         cursor: pointer;
                         display: flex;
                         align-items: center;
                         justify-content: center;
                         gap: 6px;
                         transition: background 0.15s, transform 0.05s;
+                    }
+                    .btn-copy-primary > span {
+                        white-space: nowrap;
+                        overflow: hidden;
+                        text-overflow: ellipsis;
                     }
                     .btn-copy-primary:hover {
                         background: #4338ca;
@@ -516,6 +574,7 @@
                     }
 
                     .btn-copy-secondary {
+                        flex: 0 0 auto;
                         background: #262935;
                         color: #94a3b8;
                         border: 1px solid #373c4d;
@@ -529,6 +588,85 @@
                     .btn-copy-secondary:hover {
                         background: #323746;
                         color: #e2e8f0;
+                    }
+
+                    .btn-avd-action {
+                        flex: 0 0 auto;
+                        background: #0f766e;
+                        color: #f0fdfa;
+                        border: 1px solid #14b8a6;
+                        border-radius: 6px;
+                        padding: 6px 10px;
+                        font-size: 11px;
+                        font-weight: 600;
+                        white-space: nowrap;
+                        cursor: pointer;
+                        display: inline-flex;
+                        align-items: center;
+                        justify-content: center;
+                        gap: 5px;
+                        transition: background 0.15s, border-color 0.15s, transform 0.05s;
+                    }
+                    .btn-avd-header-page {
+                        flex: 0 1 auto;
+                        min-width: 0;
+                        max-width: 145px;
+                        background: #115e59;
+                        color: #f0fdfa;
+                        border: 1px solid #14b8a6;
+                        border-radius: 6px;
+                        padding: 3px 8px;
+                        font-size: 11px;
+                        font-weight: 600;
+                        line-height: 1.25;
+                        white-space: nowrap;
+                        cursor: pointer;
+                        display: none;
+                        align-items: center;
+                        gap: 5px;
+                        transition: background 0.15s, border-color 0.15s, transform 0.05s;
+                    }
+                    :is(.btn-avd-action, .btn-avd-header-page):hover:not(:disabled) {
+                        background: #0d9488;
+                    }
+                    :is(.btn-avd-action, .btn-avd-header-page):active:not(:disabled) {
+                        transform: scale(0.98);
+                    }
+                    :is(.btn-avd-action, .btn-avd-header-page):disabled {
+                        opacity: 0.75;
+                        cursor: wait;
+                    }
+                    :is(.btn-avd-action, .btn-avd-header-page).is-queued {
+                        background: #16a34a !important;
+                        border-color: #22c55e !important;
+                    }
+                    :is(.btn-avd-action, .btn-avd-header-page).is-duplicate {
+                        background: #b45309 !important;
+                        border-color: #f59e0b !important;
+                    }
+                    :is(.btn-avd-action, .btn-avd-header-page).is-launched {
+                        background: #0284c7 !important;
+                        border-color: #38bdf8 !important;
+                    }
+                    :is(.btn-avd-action, .btn-avd-header-page).is-error {
+                        background: #dc2626 !important;
+                        border-color: #f87171 !important;
+                    }
+                    .panel-avd-page-label {
+                        white-space: nowrap;
+                        overflow: hidden;
+                        text-overflow: ellipsis;
+                    }
+                    .avd-dot {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 50%;
+                        background: #94a3b8;
+                        flex-shrink: 0;
+                    }
+                    .avd-dot.online {
+                        background: #4ade80;
+                        box-shadow: 0 0 6px rgba(74, 222, 128, 0.75);
                     }
 
                     .minimized-pill {
@@ -570,6 +708,16 @@
                             <span class="drag-handle">⠿</span>
                             <span class="header-title">M3U8 Sniffer</span>
                             <span class="stream-count-badge" id="stream-count-badge">0</span>
+                            <button
+                                type="button"
+                                class="btn-avd-header-page"
+                                id="btn-panel-avd-page"
+                                title="Send current page URL to AVD downloader"
+                                style="display: ${this.canShowPanelPageAvd() ? 'inline-flex' : 'none'};"
+                            >
+                                <span class="avd-dot ${this.avdOnline === true ? 'online' : ''}" data-avd-dot></span>
+                                <span class="panel-avd-page-label" id="panel-avd-page-label">Download page</span>
+                            </button>
                         </div>
                         <div class="header-actions">
                             <button class="hdr-btn" id="btn-minimize" title="Minimize to pill">−</button>
@@ -633,6 +781,7 @@
             this.pill = this.shadow.getElementById('widget-pill');
 
             this.attachControlListeners();
+            this.updateAvdUiVisibility();
         }
 
         attachControlListeners() {
@@ -729,6 +878,27 @@
                 this.saveFilters();
                 this.renderStreams();
             });
+
+            const btnPanelAvdPage = this.shadow.getElementById('btn-panel-avd-page');
+            const panelAvdPageLabel = this.shadow.getElementById('panel-avd-page-label');
+            if (btnPanelAvdPage) {
+                btnPanelAvdPage.addEventListener('click', async (e) => {
+                    e.stopPropagation();
+                    if (!this.canShowPanelPageAvd()) return;
+                    await this.sendAvdDownloadWithFeedback(
+                        btnPanelAvdPage,
+                        panelAvdPageLabel,
+                        {
+                            url: window.location.href,
+                            title: document.title || '',
+                            format: 'auto',
+                            defaultLabel: 'Download page',
+                            defaultTitle: 'Send current page URL to AVD downloader',
+                            isPageButton: true
+                        }
+                    );
+                });
+            }
         }
 
         async saveFilters() {
@@ -761,6 +931,144 @@
             requestAnimationFrame(() => this.clampToViewport());
         }
 
+        canShowPanelPageAvd() {
+            return this.avdEnabled === true && /^https?:\/\//i.test(window.location?.href || '');
+        }
+
+        syncAvdStatusIndicators() {
+            if (this.destroyed || !this.shadow) return;
+            const dots = this.shadow.querySelectorAll ? this.shadow.querySelectorAll('.avd-dot') : [];
+            dots.forEach(dot => {
+                dot.classList.toggle('online', this.avdOnline === true);
+            });
+            const pageBtn = this.shadow.getElementById('btn-panel-avd-page');
+            if (pageBtn && !pageBtn.classList?.contains?.('is-error')) {
+                const statusText = this.avdOnline === true ? 'Online' : (this.avdOnline === false ? 'Offline' : 'Ready');
+                pageBtn.title = `Send current page URL to AVD downloader (AVD: ${statusText})`;
+            }
+        }
+
+        updateAvdUiVisibility() {
+            if (this.destroyed || !this.shadow) return;
+            const pageBtn = this.shadow.getElementById('btn-panel-avd-page');
+            if (pageBtn && pageBtn.style) {
+                pageBtn.style.display = this.canShowPanelPageAvd() ? 'inline-flex' : 'none';
+            }
+            this.syncAvdStatusIndicators();
+            if (this.isVisible) {
+                requestAnimationFrame(() => this.clampToViewport());
+            }
+        }
+
+        async sendAvdDownloadWithFeedback(btnEl, labelEl, { url, title = '', format = 'auto', defaultLabel = 'AVD', defaultTitle = 'Send to AVD downloader', isPageButton = false }) {
+            if (!btnEl || btnEl.disabled || !url || !this.avdEnabled) return;
+
+            const feedbackClasses = ['is-queued', 'is-duplicate', 'is-launched', 'is-error'];
+            const resetClasses = () => btnEl.classList.remove(...feedbackClasses);
+
+            resetClasses();
+            btnEl.disabled = true;
+            if (labelEl) labelEl.textContent = isPageButton ? 'Sending…' : '…';
+
+            let res = null;
+            try {
+                res = await chrome.runtime.sendMessage({
+                    type: 'AVD_DOWNLOAD',
+                    url,
+                    title,
+                    format,
+                    referer: window.location.href
+                });
+            } catch (err) {
+                res = { ok: false, error: err?.message || 'Extension unreachable' };
+            }
+
+            if (this.destroyed || !btnEl.isConnected) return;
+
+            btnEl.disabled = false;
+            resetClasses();
+
+            if (res?.ok) {
+                if (res.launched) {
+                    btnEl.classList.add('is-launched');
+                    if (labelEl) labelEl.textContent = isPageButton ? '✔ Launching…' : '✔ Launch';
+                } else if (res.duplicates > 0 && !(res.queued > 0)) {
+                    this.avdOnline = true;
+                    btnEl.classList.add('is-duplicate');
+                    if (labelEl) labelEl.textContent = 'Duplicate';
+                } else if (res.queued > 0) {
+                    this.avdOnline = true;
+                    btnEl.classList.add('is-queued');
+                    if (labelEl) labelEl.textContent = res.paused ? '✔ Paused' : '✔ Queued';
+                } else if (res.status === 'pending') {
+                    this.avdOnline = true;
+                    btnEl.classList.add('is-launched');
+                    if (labelEl) labelEl.textContent = '✔ Pending';
+                } else if (res.invalid > 0) {
+                    btnEl.classList.add('is-error');
+                    if (labelEl) labelEl.textContent = '✕ Invalid';
+                } else {
+                    this.avdOnline = true;
+                    btnEl.classList.add('is-queued');
+                    if (labelEl) labelEl.textContent = '✔ Queued';
+                }
+            } else {
+                btnEl.classList.add('is-error');
+                btnEl.title = res?.error || 'Failed to send to AVD';
+                if (labelEl) labelEl.textContent = '✕ Failed';
+            }
+
+            this.syncAvdStatusIndicators();
+
+            if (isPageButton && this._avdPageResetTimer) {
+                clearTimeout(this._avdPageResetTimer);
+                this._avdPageResetTimer = null;
+            }
+
+            const timerId = setTimeout(() => {
+                this._avdCardResetTimers.delete(timerId);
+                if (isPageButton && this._avdPageResetTimer === timerId) {
+                    this._avdPageResetTimer = null;
+                }
+                if (this.destroyed || !btnEl.isConnected) return;
+                resetClasses();
+                btnEl.title = defaultTitle;
+                if (labelEl) labelEl.textContent = defaultLabel;
+                this.syncAvdStatusIndicators();
+            }, 2200);
+
+            if (isPageButton) {
+                this._avdPageResetTimer = timerId;
+            } else {
+                this._avdCardResetTimers.add(timerId);
+            }
+        }
+
+        setAvdEnabled(enabled) {
+            const nextEnabled = enabled === true;
+            const changed = this.avdEnabled !== nextEnabled;
+            this.avdEnabled = nextEnabled;
+            if (!nextEnabled) {
+                this.avdOnline = null;
+            }
+            if (this.destroyed || !this.host || !changed) return;
+            this.updateAvdUiVisibility();
+            this.renderStreams();
+            if (nextEnabled && this.isVisible) {
+                this.refreshAvdStatus();
+            }
+        }
+
+        async refreshAvdStatus() {
+            if (!this.avdEnabled || this.destroyed || !this.host || !this.isVisible) return;
+            try {
+                const res = await chrome.runtime.sendMessage({ type: 'AVD_PING' });
+                if (!this.avdEnabled || this.destroyed || !this.shadow) return;
+                this.avdOnline = !!res?.online;
+                this.syncAvdStatusIndicators();
+            } catch (e) {}
+        }
+
         setPanelVisibility(visible) {
             if (this.destroyed || !this.host) {
                 return { visible: false, minimized: false };
@@ -772,6 +1080,9 @@
                 this.isVisible = true;
                 this.userManuallyHid = false;
                 this.setMinimized(false);
+                if (this.avdEnabled) {
+                    this.refreshAvdStatus();
+                }
                 requestAnimationFrame(() => this.clampToViewport());
             } else {
                 this.host.style.display = 'none';
@@ -830,6 +1141,14 @@
                 window.removeEventListener('DOMContentLoaded', this._onDomMount);
                 this._onDomMount = null;
             }
+            if (this._avdPageResetTimer) {
+                clearTimeout(this._avdPageResetTimer);
+                this._avdPageResetTimer = null;
+            }
+            for (const timerId of this._avdCardResetTimers) {
+                clearTimeout(timerId);
+            }
+            this._avdCardResetTimers.clear();
 
             this.streams = [];
             this.selectedVariants.clear();
@@ -913,6 +1232,7 @@
             if (header) {
                 // Double-click header resets widget to default bottom-right position
                 header.addEventListener('dblclick', (e) => {
+                    if (e.target?.closest && e.target.closest('button, select, option, input')) return;
                     e.preventDefault();
                     e.stopPropagation();
                     this.applySavedPosition(null);
@@ -926,7 +1246,7 @@
                 if (!target) return;
 
                 target.addEventListener('pointerdown', (e) => {
-                    if (['BUTTON', 'SELECT', 'OPTION', 'INPUT'].includes(e.target.tagName)) return;
+                    if ((e.target?.closest && e.target.closest('button, select, option, input')) || ['BUTTON', 'SELECT', 'OPTION', 'INPUT'].includes(e.target?.tagName)) return;
 
                     this.isDragging = true;
                     this.wasDragging = false;
@@ -1061,20 +1381,38 @@
 
         setStreams(streams, options = {}) {
             if (this.destroyed || !this.host) return;
+            if (typeof options.avdEnabled === 'boolean') {
+                const avdChanged = this.avdEnabled !== options.avdEnabled;
+                this.avdEnabled = options.avdEnabled;
+                if (!this.avdEnabled) {
+                    this.avdOnline = null;
+                }
+                if (avdChanged) {
+                    this.updateAvdUiVisibility();
+                }
+            }
             const prevCount = this.streams.length;
             this.streams = this.deduplicateStreamList(streams);
             this.renderStreams();
 
             if (this.streams.length === 0) {
                 this.selectedVariants.clear();
+                if (options.hideIfEmpty && this.isVisible) {
+                    this.host.style.display = 'none';
+                    this.isVisible = false;
+                }
                 return;
             }
 
             const shouldAutoShow = options.autoShowPanel !== false;
             const hasNewStream = this.streams.length > prevCount;
             if (shouldAutoShow && (hasNewStream || (!this.userManuallyHid && !this.isVisible))) {
+                const wasVisible = this.isVisible;
                 this.host.style.display = 'block';
                 this.isVisible = true;
+                if (this.avdEnabled && !wasVisible) {
+                    this.refreshAvdStatus();
+                }
                 requestAnimationFrame(() => this.clampToViewport());
             }
         }
@@ -1110,8 +1448,12 @@
             this.streams = this.deduplicateStreamList(this.streams);
             this.renderStreams();
 
+            const wasVisible = this.isVisible;
             this.host.style.display = 'block';
             this.isVisible = true;
+            if (this.avdEnabled && !wasVisible) {
+                this.refreshAvdStatus();
+            }
         }
 
         formatDuration(seconds) {
@@ -1153,7 +1495,9 @@
                 );
 
                 let shouldUpdate = false;
-                if (hasExplicitHttpSrc) {
+                if (s.isPageLink) {
+                    shouldUpdate = true;
+                } else if (hasExplicitHttpSrc) {
                     shouldUpdate = srcMatch;
                 } else if (s.isHls !== false) {
                     const hasKnownMismatch = duration > 0 && s.duration > 0 && Math.abs(s.duration - duration) > 3;
@@ -1166,21 +1510,24 @@
                 }
 
                 if (shouldUpdate) {
-                    if ((!s.duration || s.duration === 0) && duration > 0) {
+                    if (duration > 0 && ((!s.duration || s.duration === 0) || (s.isPageLink && Math.abs(s.duration - duration) > 1))) {
                         s.duration = duration;
                         s.formattedDuration = this.formatDuration(duration);
                         updated = true;
                     }
                     s.variants.forEach(v => {
-                        if (!v.isAudio && (!v.resolution || v.resolution.includes('~') || v.resolution === 'Direct Stream')) {
+                        if (!v.isAudio && (
+                            (!v.resolution || v.resolution.includes('~') || v.resolution === 'Direct Stream') ||
+                            (s.isPageLink && v.resolution !== resolution)
+                        )) {
                             v.resolution = resolution;
                             v.resolutionLabel = resolution;
-                            if ((!v.duration || v.duration === 0) && duration > 0) {
+                            if (duration > 0 && ((!v.duration || v.duration === 0) || (s.isPageLink && Math.abs(v.duration - duration) > 1))) {
                                 v.duration = duration;
                                 v.formattedDuration = this.formatDuration(duration);
                             }
                             const activeDur = v.duration || duration || s.duration;
-                            if (activeDur > 0) {
+                            if (!s.isPageLink && activeDur > 0) {
                                 if (s.isHls === false && v.estimatedBytes > 0) {
                                     v.bandwidth = Math.round((v.estimatedBytes * 8) / activeDur);
                                 } else {
@@ -1358,28 +1705,36 @@
             const orderedVariants = [...videoVariants, ...audioVariants];
 
             const activeRes = activeVariant?.resolution || activeVariant?.resolutionLabel;
-            const showResBadge = activeRes && !activeRes.startsWith('Audio');
+            const showResBadge = activeRes && !activeRes.startsWith('Audio') && activeRes !== 'YouTube Video' && activeRes !== 'Video Link';
             const resBadgeText = showResBadge ? activeRes : (stream.isMaster ? 'Multi-res' : '');
             const formatBadge = stream.mediaFormat || (stream.isHls === false ? (isAudioCard ? 'AUDIO' : 'VIDEO') : 'M3U8');
-            const kindLabel = stream.isMaster
-                ? 'Master (Multi-quality)'
-                : (stream.isHls === false
-                    ? (isAudioCard ? `${formatBadge} Audio` : `${formatBadge} Video`)
-                    : (isAudioCard ? 'Audio Stream' : 'Direct Stream'));
-            const copyButtonText = `📋 Copy ${formatBadge}`;
+            const isPageLink = !!stream.isPageLink;
+            const kindLabel = isPageLink
+                ? 'YouTube Video'
+                : (stream.isMaster
+                    ? 'Master (Multi-quality)'
+                    : (stream.isHls === false
+                        ? (isAudioCard ? `${formatBadge} Audio` : `${formatBadge} Video`)
+                        : (isAudioCard ? 'Audio Stream' : 'Direct Stream')));
+            const copyButtonText = isPageLink ? '📋 Copy Video Link' : `📋 Copy ${formatBadge}`;
+
+            const hasSizeBadge = Boolean(activeVariant?.formattedSize && activeVariant.formattedSize !== 'Unknown size');
+            const badgesHtml = [
+                stream.isLive ? '<span class="badge badge-live">LIVE</span>' : '',
+                stream.duration > 0 ? `<span class="badge badge-duration">⏱ ${escapeHtml(stream.formattedDuration)}</span>` : '',
+                hasSizeBadge ? `<span class="badge badge-size" id="size-badge-${escapeHtml(stream.id)}">💾 ${escapeHtml(activeVariant.formattedSize)}</span>` : '',
+                resBadgeText ? `<span class="badge badge-format" id="res-badge-${escapeHtml(stream.id)}">${escapeHtml(resBadgeText)}</span>` : ''
+            ].filter(Boolean).join('');
 
             card.innerHTML = `
                 <div class="card-header">
                     <span class="media-type-icon">${icon}</span>
                     <div class="media-info">
-                        <span class="media-title">${escapeHtml(mediaLabel)}</span>
-                        <span class="media-subtext" title="${escapeHtml(stream.masterUrl)}">${escapeHtml(stream.origin)} • ${escapeHtml(kindLabel)}</span>
-                        <div class="media-badges">
-                            ${stream.isLive ? '<span class="badge badge-live">LIVE</span>' : ''}
-                            ${stream.duration > 0 ? `<span class="badge badge-duration">⏱ ${escapeHtml(stream.formattedDuration)}</span>` : ''}
-                            ${activeVariant?.formattedSize && activeVariant.formattedSize !== 'Unknown size' ? `<span class="badge badge-size" id="size-badge-${escapeHtml(stream.id)}">💾 ${escapeHtml(activeVariant.formattedSize)}</span>` : ''}
-                            ${resBadgeText ? `<span class="badge badge-format" id="res-badge-${escapeHtml(stream.id)}">${escapeHtml(resBadgeText)}</span>` : ''}
+                        <div class="media-title-row" title="${escapeHtml(stream.masterUrl)}">
+                            <span class="media-title">${escapeHtml(mediaLabel)}</span>
+                            <span class="media-subtext">${escapeHtml(stream.origin)} • ${escapeHtml(kindLabel)}</span>
                         </div>
+                        ${badgesHtml ? `<div class="media-badges">${badgesHtml}</div>` : ''}
                     </div>
                 </div>
 
@@ -1406,11 +1761,17 @@
                         <button class="btn-copy-secondary" id="btn-copy-master-${escapeHtml(stream.id)}" title="Copy master adaptive playlist URL (synced audio & video)">
                             Copy Master
                         </button>
-                    ` : (stream.isHls === false ? `
+                    ` : (!isPageLink && stream.isHls === false ? `
                         <button class="btn-copy-secondary" id="btn-open-${escapeHtml(stream.id)}" title="Open direct media URL in a new tab">
                             ↗ Open
                         </button>
                     ` : '')}
+                    ${this.avdEnabled ? `
+                    <button class="btn-avd-action" id="btn-avd-${escapeHtml(stream.id)}" title="Send selected stream to AVD downloader">
+                        <span class="avd-dot ${this.avdOnline === true ? 'online' : ''}" data-avd-dot></span>
+                        <span class="avd-btn-label">AVD</span>
+                    </button>
+                    ` : ''}
                 </div>
             `;
 
@@ -1442,11 +1803,22 @@
                 });
             });
 
-            const getActiveVariantUrl = () => {
+            const getActiveVariant = () => {
                 const activeChip = chipsContainer.querySelector('.variant-chip.active');
                 const chipIdx = activeChip ? parseInt(activeChip.dataset.idx, 10) : NaN;
                 const activeIdx = !Number.isNaN(chipIdx) ? chipIdx : selectedIdx;
-                return stream.variants[activeIdx]?.url || stream.masterUrl;
+                return stream.variants[activeIdx] || stream.variants[0] || null;
+            };
+
+            const getActiveVariantUrl = () => {
+                if (stream.isPageLink) {
+                    const pageYt = getYouTubePageInfo(window.location.href);
+                    const cardYt = getYouTubePageInfo(stream.masterUrl);
+                    if (pageYt.isVideoPage && pageYt.videoId === cardYt.videoId) {
+                        return window.location.href;
+                    }
+                }
+                return getActiveVariant()?.url || stream.masterUrl;
             };
 
             const btnCopy = card.querySelector(`#btn-copy-${stream.id}`);
@@ -1469,6 +1841,7 @@
                 btnCopy.innerHTML = `<span>✓ Copied!</span>`;
 
                 setTimeout(() => {
+                    if (this.destroyed || !btnCopy.isConnected) return;
                     btnCopy.classList.remove('copied');
                     btnCopy.innerHTML = `<span>${escapeHtml(copyButtonText)}</span>`;
                 }, 2000);
@@ -1482,6 +1855,26 @@
                     if (targetUrl) {
                         window.open(targetUrl, '_blank', 'noopener');
                     }
+                });
+            }
+
+            const btnAvd = card.querySelector(`#btn-avd-${stream.id}`);
+            if (btnAvd) {
+                btnAvd.addEventListener('click', async (e) => {
+                    e.stopPropagation();
+                    const activeVar = getActiveVariant();
+                    const targetUrl = getActiveVariantUrl();
+                    if (!targetUrl) return;
+                    const format = activeVar?.isAudio ? 'audio' : 'auto';
+                    const labelEl = btnAvd.querySelector('.avd-btn-label');
+                    await this.sendAvdDownloadWithFeedback(btnAvd, labelEl, {
+                        url: targetUrl,
+                        title: '',
+                        format,
+                        defaultLabel: 'AVD',
+                        defaultTitle: 'Send selected stream to AVD downloader',
+                        isPageButton: false
+                    });
                 });
             }
 
@@ -1515,7 +1908,23 @@
     let domObserver = null;
     let mutationRaf = null;
     let isDestroyed = false;
+    let lastKnownHref = window.location.href;
     const sentMediaUrls = new Set();
+
+    function handleYouTubeSpaNavigation() {
+        if (isDestroyed || !isTopFrame) return;
+        const currentHref = window.location.href;
+        if (!currentHref || currentHref === lastKnownHref) return;
+        lastKnownHref = currentHref;
+        sentMediaUrls.clear();
+        try {
+            chrome.runtime.sendMessage({
+                type: 'PAGE_URL_CHANGED',
+                url: currentHref,
+                title: document.title || ''
+            });
+        } catch (e) {}
+    }
 
     function isIgnoredSrc(src) {
         if (!src || typeof src !== 'string') return true;
@@ -1536,6 +1945,7 @@
 
     function inspectMediaElements() {
         if (isDestroyed) return;
+        if (getYouTubePageInfo(window.location.href).isYouTube) return;
         const mediaNodes = document.querySelectorAll('video, audio, source');
         mediaNodes.forEach(node => {
             const parentMedia = node.tagName === 'SOURCE' ? node.closest('video, audio') : node;
@@ -1572,8 +1982,21 @@
     // Inspect live playing <video> elements to capture exact decoded pixel dimensions
     function inspectVideoResolutions() {
         if (isDestroyed) return;
+        const yt = getYouTubePageInfo(window.location.href);
+        if (yt.isYouTube && (!isTopFrame || !yt.isVideoPage)) return;
         inspectMediaElements();
-        const videoNodes = document.querySelectorAll('video');
+        let videoNodes = [...document.querySelectorAll('video')];
+        if (yt.isYouTube) {
+            const activeShortVideo = document.querySelector && document.querySelector('ytd-reel-video-renderer[is-active] video');
+            const mainPlayerVideo = document.querySelector && document.querySelector('#movie_player:not(.ad-showing) video.html5-main-video');
+            if (activeShortVideo) {
+                videoNodes = [activeShortVideo];
+            } else if (mainPlayerVideo) {
+                videoNodes = [mainPlayerVideo];
+            } else {
+                videoNodes = videoNodes.filter(v => !(typeof v.closest === 'function' && v.closest('.ad-showing')));
+            }
+        }
         videoNodes.forEach(v => {
             if (v.videoWidth > 0 && v.videoHeight > 0) {
                 const resolution = `${v.videoWidth}x${v.videoHeight}`;
@@ -1619,6 +2042,8 @@
         document.removeEventListener('loadedmetadata', inspectVideoResolutions, true);
         document.removeEventListener('playing', inspectVideoResolutions, true);
         document.removeEventListener('resize', inspectVideoResolutions, true);
+        document.removeEventListener('yt-navigate-finish', handleYouTubeSpaNavigation);
+        window.removeEventListener('popstate', handleYouTubeSpaNavigation);
         window.removeEventListener('DOMContentLoaded', onDomContentLoaded);
         chrome.runtime.onMessage.removeListener(onRuntimeMessage);
 
@@ -1659,7 +2084,15 @@
 
         if (panel) {
             if (message.type === 'STREAMS_UPDATED' && Array.isArray(message.streams)) {
-                panel.setStreams(message.streams, { autoShowPanel: message.autoShowPanel });
+                panel.setStreams(message.streams, {
+                    autoShowPanel: message.autoShowPanel,
+                    avdEnabled: message.avdEnabled,
+                    hideIfEmpty: !!message.hideIfEmpty
+                });
+            } else if (message.type === 'SETTINGS_UPDATED') {
+                if (typeof message.avdEnabled === 'boolean') {
+                    panel.setAvdEnabled(message.avdEnabled);
+                }
             } else if (message.type === 'STREAM_DETECTED' && message.stream) {
                 panel.addStream(message.stream);
             } else if (message.type === 'TOGGLE_PANEL') {
@@ -1699,17 +2132,25 @@
 
         if (isTopFrame) {
             panel = new M3U8Panel();
+            panel.setAvdEnabled(!!state.avdEnabled);
             await panel.init();
             if (isDestroyed) return;
 
             if (Array.isArray(state.streams) && state.streams.length > 0) {
-                panel.setStreams(state.streams, { autoShowPanel: state.autoShowPanel });
+                panel.setStreams(state.streams, {
+                    autoShowPanel: state.autoShowPanel,
+                    avdEnabled: state.avdEnabled
+                });
             }
         }
 
         document.addEventListener('loadedmetadata', inspectVideoResolutions, true);
         document.addEventListener('playing', inspectVideoResolutions, true);
         document.addEventListener('resize', inspectVideoResolutions, true);
+        if (isTopFrame && getYouTubePageInfo(window.location.href).isYouTube) {
+            document.addEventListener('yt-navigate-finish', handleYouTubeSpaNavigation);
+            window.addEventListener('popstate', handleYouTubeSpaNavigation);
+        }
 
         domObserver = new MutationObserver(() => {
             if (isDestroyed || mutationRaf) return;

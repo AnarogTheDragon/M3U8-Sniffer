@@ -33,6 +33,10 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .visually-hidden:where(:not(:focus-within, :active)) {
   position: absolute !important;
   clip-path: inset(50%) !important;
@@ -458,6 +462,51 @@ body {
 
 .action-btn:disabled .icon-svg {
   color: var(--text-muted);
+}
+
+.action-btn-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.avd-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.avd-badge[hidden] {
+  display: none;
+}
+
+.avd-badge.is-online {
+  background: rgba(34, 197, 94, 0.16);
+  color: var(--accent-green);
+  border-color: rgba(74, 222, 128, 0.45);
+}
+
+.action-btn-avd.is-queued {
+  color: var(--accent-green);
+}
+
+.action-btn-avd.is-duplicate {
+  color: var(--accent-warn);
+}
+
+.action-btn-avd.is-launched {
+  color: var(--accent);
+}
+
+.action-btn-avd.is-error {
+  color: var(--accent-red);
 }
 
 /* Settings View */

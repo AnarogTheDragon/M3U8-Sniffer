@@ -1363,3 +1363,38 @@ export async function inspectDirectMedia(targetUrl, pageInfo = {}, headerMeta = 
         discoveredAt: Date.now()
     };
 }
+
+export function isYouTubeHostname(hostname = '') {
+    const host = String(hostname || '').toLowerCase();
+    return host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com';
+}
+
+export function getYouTubeVideoInfo(rawUrl = '') {
+    if (!rawUrl || typeof rawUrl !== 'string') {
+        return { isYouTube: false, isVideoPage: false, videoId: '', pageUrl: '' };
+    }
+    try {
+        const parsed = new URL(rawUrl);
+        if (!isYouTubeHostname(parsed.hostname)) {
+            return { isYouTube: false, isVideoPage: false, videoId: '', pageUrl: '' };
+        }
+        const path = parsed.pathname || '/';
+        let videoId = '';
+        if (path === '/watch' || path === '/watch/') {
+            videoId = (parsed.searchParams.get('v') || '').trim();
+        } else {
+            const match = path.match(/^\/(shorts|live)\/([A-Za-z0-9_-]{6,})/);
+            if (match) {
+                videoId = match[2];
+            }
+        }
+        return {
+            isYouTube: true,
+            isVideoPage: Boolean(videoId),
+            videoId,
+            pageUrl: rawUrl
+        };
+    } catch (e) {
+        return { isYouTube: false, isVideoPage: false, videoId: '', pageUrl: '' };
+    }
+}

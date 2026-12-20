@@ -12,6 +12,8 @@ import {
     parseContentRangeTotal,
     extractFilenameFromDisposition,
     canonicalUrl,
+    generateMediaId,
+    getYouTubeVideoInfo,
     formatDuration,
     formatFileSize,
     formatBitrate,
@@ -23,7 +25,8 @@ const CONTENT_SCRIPT_ID = 'm3u8-sniffer-content';
 const STORAGE_KEYS = {
     GLOBAL_ENABLED: 'sniffer_global_enabled',
     DISABLED_SITES: 'sniffer_disabled_sites',
-    AUTO_SHOW_PANEL: 'sniffer_auto_show_panel'
+    AUTO_SHOW_PANEL: 'sniffer_auto_show_panel',
+    AVD_ENABLED: 'sniffer_avd_enabled'
 };
 
 const SESSION_KEYS = {
@@ -114,7 +117,8 @@ async function getSettings() {
     const result = await chrome.storage.local.get({
         [STORAGE_KEYS.GLOBAL_ENABLED]: true,
         [STORAGE_KEYS.DISABLED_SITES]: [],
-        [STORAGE_KEYS.AUTO_SHOW_PANEL]: true
+        [STORAGE_KEYS.AUTO_SHOW_PANEL]: true,
+        [STORAGE_KEYS.AVD_ENABLED]: false
     });
 
     const disabledSites = Array.isArray(result[STORAGE_KEYS.DISABLED_SITES])
@@ -124,7 +128,8 @@ async function getSettings() {
     return {
         globalEnabled: result[STORAGE_KEYS.GLOBAL_ENABLED] !== false,
         disabledSites,
-        autoShowPanel: result[STORAGE_KEYS.AUTO_SHOW_PANEL] !== false
+        autoShowPanel: result[STORAGE_KEYS.AUTO_SHOW_PANEL] !== false,
+        avdEnabled: result[STORAGE_KEYS.AVD_ENABLED] === true
     };
 }
 
@@ -246,6 +251,7 @@ async function clearAllSessionDnrRules() {
 }
 
 // Dynamic DNR rule helper to ensure extension fetches carry proper Referer & Origin for protected CDNs
+// Never applies to loopback (127.0.0.1 / localhost) so local AVD calls keep their chrome-extension:// Origin
 async function configureRefererRule(tabId, pageUrl) {
     if (!chrome.declarativeNetRequest || !pageUrl) return;
     try {
@@ -265,11 +271,135 @@ async function configureRefererRule(tabId, pageUrl) {
                 },
                 condition: {
                     initiatorDomains: [chrome.runtime.id],
+                    excludedRequestDomains: ['127.0.0.1', 'localhost'],
                     resourceTypes: ['xmlhttprequest', 'other']
                 }
             }]
         });
     } catch (e) {}
+}
+
+const AVD_BASE_URL = 'http://127.0.0.1:45890';
+const AVD_ALLOWED_FORMATS = new Set(['auto', 'mp4', 'mp3', 'audio']);
+
+async function ensureLoopbackDnrClear() {
+    if (!chrome.declarativeNetRequest) return;
+    try {
+        const rules = await chrome.declarativeNetRequest.getSessionRules();
+        const unsafeIds = (rules || [])
+            .filter(r => !r?.condition?.excludedRequestDomains?.includes('127.0.0.1'))
+            .map(r => r.id);
+        if (unsafeIds.length > 0) {
+            await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: unsafeIds });
+        }
+    } catch (e) {}
+}
+
+async function pingAVD() {
+    await ensureLoopbackDnrClear();
+    try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 800);
+        const res = await fetch(`${AVD_BASE_URL}/ping`, {
+            method: 'GET',
+            signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+        return { online: !!res.ok };
+    } catch (e) {
+        return { online: false };
+    }
+}
+
+async function sendToAVD({ url, title = '', format = 'auto', referer = '' }) {
+    if (!url || typeof url !== 'string') {
+        return { ok: false, error: 'Missing media URL' };
+    }
+    try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return { ok: false, error: 'Unsupported URL protocol' };
+        }
+    } catch (e) {
+        return { ok: false, error: 'Invalid media URL' };
+    }
+
+    const safeFormat = AVD_ALLOWED_FORMATS.has(format) ? format : 'auto';
+    const safeTitle = typeof title === 'string' ? title : '';
+    const safeReferer = typeof referer === 'string' ? referer : '';
+
+    await ensureLoopbackDnrClear();
+
+    const postOnce = async () => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 2500);
+        const res = await fetch(`${AVD_BASE_URL}/download`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                url,
+                title: safeTitle,
+                format: safeFormat,
+                referer: safeReferer
+            }),
+            signal: controller.signal
+        });
+        clearTimeout(timeoutId);
+
+        let data = {};
+        let rawText = '';
+        try {
+            rawText = await res.text();
+            if (rawText) {
+                data = JSON.parse(rawText);
+            }
+        } catch (e) {}
+
+        return { res, data, rawText };
+    };
+
+    try {
+        let { res, data, rawText } = await postOnce();
+
+        // Retry once if a stale DNR rule forged a non-extension Origin
+        if (res.status === 403 && chrome.declarativeNetRequest) {
+            await clearAllSessionDnrRules();
+            ({ res, data, rawText } = await postOnce());
+        }
+
+        if (res.ok) {
+            return { ok: true, httpStatus: res.status, ...data };
+        }
+        return {
+            ok: false,
+            httpStatus: res.status,
+            error: data.error || rawText || `HTTP ${res.status}`,
+            ...data
+        };
+    } catch (e) {
+        // AVD is not running yet -> cold-launch via avd:// protocol
+        const params = new URLSearchParams({ url, format: safeFormat });
+        if (safeTitle) params.set('title', safeTitle);
+        if (safeReferer) params.set('referer', safeReferer);
+        return { ok: true, protocolUrl: `avd://download?${params.toString()}` };
+    }
+}
+
+async function launchAVDProtocol(protocolUrl) {
+    try {
+        const helperTab = await chrome.tabs.create({ url: protocolUrl, active: false });
+        if (helperTab?.id) {
+            const helperId = helperTab.id;
+            setTimeout(async () => {
+                try {
+                    await chrome.tabs.remove(helperId);
+                } catch (e) {}
+            }, 2500);
+        }
+        return { ok: true, launched: true, protocolUrl };
+    } catch (e) {
+        return { ok: false, error: e?.message || 'Failed to launch AVD protocol' };
+    }
 }
 
 async function getTabStreams(tabId) {
@@ -502,8 +632,26 @@ function deduplicateStreams(streams, redirects = {}) {
     return out;
 }
 
-async function clearTabStreams(tabId) {
-    const keys = [`streams_tab_${tabId}`, `origin_tab_${tabId}`, `midpage_tab_${tabId}`, `redirects_tab_${tabId}`];
+async function clearTabStreams(tabId, { markYouTubeCleared = false } = {}) {
+    if (markYouTubeCleared) {
+        try {
+            const lastKey = `yt_last_vid_${tabId}`;
+            const prev = await chrome.storage.session.get(lastKey);
+            if (prev[lastKey]) {
+                await chrome.storage.session.set({ [`yt_cleared_vid_${tabId}`]: prev[lastKey] });
+            }
+        } catch (e) {}
+    }
+    const keys = [
+        `streams_tab_${tabId}`,
+        `origin_tab_${tabId}`,
+        `midpage_tab_${tabId}`,
+        `redirects_tab_${tabId}`,
+        `yt_last_vid_${tabId}`
+    ];
+    if (!markYouTubeCleared) {
+        keys.push(`yt_cleared_vid_${tabId}`);
+    }
     await chrome.storage.session.remove(keys);
     await clearTabDnrRule(tabId);
     for (const key of pendingUrls) {
@@ -523,12 +671,185 @@ async function clearAllSessionData() {
         k.startsWith('streams_tab_') ||
         k.startsWith('origin_tab_') ||
         k.startsWith('midpage_tab_') ||
-        k.startsWith('redirects_tab_')
+        k.startsWith('redirects_tab_') ||
+        k.startsWith('yt_last_vid_') ||
+        k.startsWith('yt_cleared_vid_')
     );
     if (keysToRemove.length > 0) {
         await chrome.storage.session.remove(keysToRemove);
     }
     await clearAllSessionDnrRules();
+}
+
+function buildYouTubeVideoStream(pageUrl, pageTitle = '') {
+    const yt = getYouTubeVideoInfo(pageUrl);
+    if (!yt.isVideoPage) return null;
+
+    let origin = 'www.youtube.com';
+    try {
+        origin = new URL(pageUrl).hostname || origin;
+    } catch (e) {}
+
+    const cleanTitle = String(pageTitle || '').replace(/\s*-\s*YouTube\s*$/i, '').trim();
+    const mediaGroupId = `yt_${yt.videoId}`;
+
+    return {
+        id: generateMediaId(`yt:${yt.videoId}`),
+        mediaGroupId,
+        masterUrl: pageUrl,
+        aliases: [canonicalUrl(pageUrl)],
+        isMaster: false,
+        isHls: false,
+        isPageLink: true,
+        mediaFormat: 'VIDEO',
+        fileName: '',
+        mediaType: 'video',
+        title: cleanTitle || 'YouTube Video',
+        origin,
+        duration: 0,
+        formattedDuration: 'Unknown',
+        isLive: false,
+        variants: [
+            {
+                url: pageUrl,
+                resolution: null,
+                resolutionLabel: 'YouTube Video',
+                bandwidth: 0,
+                duration: 0,
+                formattedDuration: 'Unknown',
+                estimatedBytes: 0,
+                formattedSize: 'Unknown size',
+                formattedBitrate: '',
+                isAudio: false
+            }
+        ],
+        discoveredAt: Date.now()
+    };
+}
+
+async function syncYouTubeTabState(tabId, pageUrl, pageTitle = '', options = {}) {
+    const yt = getYouTubeVideoInfo(pageUrl);
+    if (!yt.isYouTube || !tabId || tabId < 0) {
+        return { handled: false };
+    }
+
+    const startEpoch = await getTeardownEpoch();
+    const check = await isSnifferEnabledForTab(tabId, pageUrl);
+    if (!check.active) {
+        return { handled: true, active: false, changed: false, streams: [] };
+    }
+
+    const result = await enqueueTabUpdate(tabId, async () => {
+        const currentEpoch = await getTeardownEpoch();
+        const postCheck = await isSnifferEnabledForTab(tabId, pageUrl);
+        if (!postCheck.active || currentEpoch !== startEpoch) {
+            return { handled: true, active: false, changed: false, streams: [] };
+        }
+
+        const lastKey = `yt_last_vid_${tabId}`;
+        const clearedKey = `yt_cleared_vid_${tabId}`;
+        const sessionMeta = await chrome.storage.session.get([lastKey, clearedKey]);
+        const currentStreams = await getTabStreams(tabId);
+
+        if (!yt.isVideoPage) {
+            await chrome.storage.session.remove([
+                `streams_tab_${tabId}`,
+                `redirects_tab_${tabId}`,
+                `midpage_tab_${tabId}`,
+                lastKey,
+                clearedKey
+            ]);
+            const hadStreams = currentStreams.length > 0;
+            return {
+                handled: true,
+                active: true,
+                changed: hadStreams,
+                streams: [],
+                newStream: null,
+                hideIfEmpty: hadStreams,
+                settings: postCheck.settings
+            };
+        }
+
+        const expectedGroup = `yt_${yt.videoId}`;
+        const prevCleared = options.resetCleared ? '' : (sessionMeta[clearedKey] || '');
+        if (options.resetCleared) {
+            await chrome.storage.session.remove(clearedKey);
+        } else if (prevCleared && prevCleared === yt.videoId) {
+            return {
+                handled: true,
+                active: true,
+                changed: false,
+                streams: currentStreams,
+                newStream: null,
+                settings: postCheck.settings
+            };
+        }
+
+        const existing = currentStreams.find(s => s.isPageLink && s.mediaGroupId === expectedGroup);
+        if (existing && currentStreams.length === 1) {
+            let updated = false;
+            const cleanTitle = String(pageTitle || '').replace(/\s*-\s*YouTube\s*$/i, '').trim();
+            if (cleanTitle && (!existing.title || existing.title === 'YouTube Video') && existing.title !== cleanTitle) {
+                existing.title = cleanTitle;
+                updated = true;
+            }
+            if (existing.masterUrl !== pageUrl) {
+                existing.masterUrl = pageUrl;
+                existing.aliases = [...new Set([...(existing.aliases || []), canonicalUrl(pageUrl)].filter(Boolean))];
+                if (existing.variants?.[0]) {
+                    existing.variants[0].url = pageUrl;
+                }
+                updated = true;
+            }
+            if (prevCleared && prevCleared !== yt.videoId) {
+                await chrome.storage.session.remove(clearedKey);
+            }
+            await chrome.storage.session.set({ [lastKey]: yt.videoId });
+            if (updated) {
+                await saveTabStreams(tabId, currentStreams);
+            }
+            return {
+                handled: true,
+                active: true,
+                changed: updated,
+                streams: currentStreams,
+                newStream: null,
+                settings: postCheck.settings
+            };
+        }
+
+        const ytStream = buildYouTubeVideoStream(pageUrl, pageTitle);
+        const nextStreams = ytStream ? [ytStream] : [];
+        await saveTabStreams(tabId, nextStreams);
+        await chrome.storage.session.set({ [lastKey]: yt.videoId });
+        await chrome.storage.session.remove([clearedKey, `midpage_tab_${tabId}`]);
+
+        return {
+            handled: true,
+            active: true,
+            changed: true,
+            streams: nextStreams,
+            newStream: ytStream,
+            settings: postCheck.settings
+        };
+    });
+
+    if (result.handled && result.active && result.changed) {
+        await updateTabActionAppearance(tabId, pageUrl, result.settings, result.streams.length);
+        if (!options.skipBroadcast) {
+            await broadcastStreamsToTab(
+                tabId,
+                result.streams,
+                result.newStream || null,
+                result.settings.autoShowPanel,
+                result.settings.avdEnabled,
+                { hideIfEmpty: !!result.hideIfEmpty }
+            );
+        }
+    }
+
+    return result;
 }
 
 async function updateTabActionAppearance(tabId, url, settings, streamCount = 0) {
@@ -644,7 +965,9 @@ async function setGlobalEnabledState(enabled, activeTabId = null) {
             const check = await isSnifferEnabledForTab(activeTabId);
             if (check.active) {
                 const injected = await ensureContentScriptInjected(activeTabId);
-                if (injected) {
+                if (getYouTubeVideoInfo(check.url).isYouTube) {
+                    await syncYouTubeTabState(activeTabId, check.url, '', { resetCleared: true });
+                } else if (injected) {
                     const streams = await getTabStreams(activeTabId);
                     if (streams.length === 0) {
                         await chrome.storage.session.set({ [`midpage_tab_${activeTabId}`]: true });
@@ -688,6 +1011,13 @@ async function setSiteEnabledState(hostname, enabled, activeTabId = null) {
             await teardownTab(tab.id);
             await updateTabActionAppearance(tab.id, tab.url || '', nextSettings, 0);
         } else if (nextSettings.globalEnabled) {
+            if (tab.id === activeTabId && getYouTubeVideoInfo(tab.url || '').isYouTube) {
+                const injected = await ensureContentScriptInjected(tab.id);
+                await syncYouTubeTabState(tab.id, tab.url || '', tab.title || '', { resetCleared: true, skipBroadcast: !injected });
+                const streams = await getTabStreams(tab.id);
+                await updateTabActionAppearance(tab.id, tab.url || '', nextSettings, streams.length);
+                return;
+            }
             const streams = await getTabStreams(tab.id);
             await updateTabActionAppearance(tab.id, tab.url || '', nextSettings, streams.length);
             if (tab.id === activeTabId) {
@@ -722,6 +1052,9 @@ async function getPopupState(tabId) {
     let panelMinimized = false;
 
     if (active && tab?.id) {
+        if (getYouTubeVideoInfo(tabUrl).isYouTube) {
+            await syncYouTubeTabState(tab.id, tabUrl, tab?.title || '');
+        }
         streams = await getTabStreams(tab.id);
         const sessionInfo = await chrome.storage.session.get(`midpage_tab_${tab.id}`);
         midpage = !!sessionInfo[`midpage_tab_${tab.id}`];
@@ -740,9 +1073,11 @@ async function getPopupState(tabId) {
     return {
         globalEnabled: settings.globalEnabled,
         autoShowPanel: settings.autoShowPanel,
+        avdEnabled: settings.avdEnabled,
         disabledSites: settings.disabledSites,
         tabId: tab?.id || tabId || null,
         tabUrl,
+        tabTitle: tab?.title || '',
         hostname,
         inspectable,
         siteEnabled,
@@ -831,13 +1166,16 @@ function extractHeaderMeta(details) {
     return { contentType, totalBytes, fileName };
 }
 
-async function broadcastStreamsToTab(tabId, streams, newStream, autoShowPanel) {
+async function broadcastStreamsToTab(tabId, streams, newStream, autoShowPanel, avdEnabled = undefined, extraOptions = {}) {
+    const resolvedAvd = typeof avdEnabled === 'boolean' ? avdEnabled : (await getSettings()).avdEnabled;
     const payload = {
         type: 'STREAMS_UPDATED',
         streams,
         newStream,
         totalCount: streams.length,
-        autoShowPanel
+        autoShowPanel,
+        avdEnabled: resolvedAvd,
+        hideIfEmpty: !!extraOptions.hideIfEmpty
     };
 
     try {
@@ -855,9 +1193,10 @@ async function broadcastStreamsToTab(tabId, streams, newStream, autoShowPanel) {
 // Process an intercepted or inspected M3U8 URL
 async function processStreamUrl(tabId, url, pageTitle = '', pageUrl = '', forceHls = false) {
     if (!tabId || tabId < 0 || (!forceHls && !isM3U8Url(url))) return;
+    if (getYouTubeVideoInfo(url).isYouTube || getYouTubeVideoInfo(pageUrl).isYouTube) return;
 
     const status = await isSnifferEnabledForTab(tabId, pageUrl);
-    if (!status.active) return;
+    if (!status.active || getYouTubeVideoInfo(status.url).isYouTube) return;
 
     const effectivePageUrl = pageUrl || status.url;
     const startEpoch = await getTeardownEpoch();
@@ -994,9 +1333,10 @@ async function processStreamUrl(tabId, url, pageTitle = '', pageUrl = '', forceH
 // Process a direct or script-proxied progressive media URL (e.g. MP4, WebM, remote_control.php?file=...mp4)
 async function processDirectMediaUrl(tabId, url, pageTitle = '', pageUrl = '', headerMeta = {}, pageHints = {}) {
     if (!tabId || tabId < 0 || !url || isSegmentUrl(url)) return;
+    if (getYouTubeVideoInfo(url).isYouTube || getYouTubeVideoInfo(pageUrl).isYouTube) return;
 
     const status = await isSnifferEnabledForTab(tabId, pageUrl);
-    if (!status.active) return;
+    if (!status.active || getYouTubeVideoInfo(status.url).isYouTube) return;
 
     const effectivePageUrl = pageUrl || status.url;
     const startEpoch = await getTeardownEpoch();
@@ -1136,6 +1476,7 @@ async function processDirectMediaUrl(tabId, url, pageTitle = '', pageUrl = '', h
 // Initialize registration and icons on install / update / browser startup
 async function initializeExtensionState() {
     const settings = await getSettings();
+    await clearAllSessionDnrRules();
     await syncContentScriptRegistration();
     await syncGlobalActionDefaults(settings.globalEnabled);
 
@@ -1164,6 +1505,7 @@ chrome.webRequest.onBeforeRequest.addListener(
     (details) => {
         const { tabId, url } = details;
         if (tabId < 0 || !isM3U8Url(url)) return;
+        if (getYouTubeVideoInfo(url).isYouTube || getYouTubeVideoInfo(details.documentUrl || details.initiator || '').isYouTube) return;
 
         (async () => {
             let pageTitle = '';
@@ -1175,6 +1517,7 @@ chrome.webRequest.onBeforeRequest.addListener(
             } catch (e) {
                 return;
             }
+            if (getYouTubeVideoInfo(pageUrl).isYouTube) return;
             await processStreamUrl(tabId, url, pageTitle, pageUrl);
         })();
     },
@@ -1188,6 +1531,7 @@ chrome.webRequest.onHeadersReceived.addListener(
         if (tabId < 0 || !url || url.startsWith('blob:') || url.startsWith('data:')) return;
         if (statusCode < 200 || statusCode >= 300 || statusCode === 204) return;
         if (isSegmentUrl(url)) return;
+        if (getYouTubeVideoInfo(url).isYouTube || getYouTubeVideoInfo(details.documentUrl || details.initiator || '').isYouTube) return;
 
         const headerMeta = extractHeaderMeta(details);
         if (isRejectedNonMediaContentType(headerMeta.contentType)) return;
@@ -1215,6 +1559,7 @@ chrome.webRequest.onHeadersReceived.addListener(
             } catch (e) {
                 return;
             }
+            if (getYouTubeVideoInfo(pageUrl).isYouTube) return;
 
             if (isHls) {
                 await processStreamUrl(tabId, url, pageTitle, pageUrl, true);
@@ -1232,6 +1577,13 @@ chrome.webRequest.onBeforeRedirect.addListener(
     (details) => {
         const { tabId, url, redirectUrl, type } = details;
         if (tabId < 0 || !url || !redirectUrl || isSegmentUrl(url)) return;
+        if (
+            getYouTubeVideoInfo(url).isYouTube ||
+            getYouTubeVideoInfo(redirectUrl).isYouTube ||
+            getYouTubeVideoInfo(details.documentUrl || details.initiator || '').isYouTube
+        ) {
+            return;
+        }
 
         const isCandidate =
             type === 'media' ||
@@ -1243,7 +1595,7 @@ chrome.webRequest.onBeforeRedirect.addListener(
 
         (async () => {
             const check = await isSnifferEnabledForTab(tabId);
-            if (!check.active) return;
+            if (!check.active || getYouTubeVideoInfo(check.url).isYouTube) return;
 
             const result = await enqueueTabUpdate(tabId, async () => {
                 const redirects = await getTabRedirects(tabId);
@@ -1365,7 +1717,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         (async () => {
             const tabId = message.tabId;
             if (tabId) {
-                await clearTabStreams(tabId);
+                await clearTabStreams(tabId, { markYouTubeCleared: true });
                 try {
                     await chrome.tabs.sendMessage(tabId, { type: 'STREAMS_UPDATED', streams: [] }, { frameId: 0 });
                 } catch (e) {}
@@ -1381,6 +1733,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const tabId = message.tabId;
             const check = await isSnifferEnabledForTab(tabId);
             if (check.active) {
+                if (getYouTubeVideoInfo(check.url).isYouTube) {
+                    await syncYouTubeTabState(tabId, check.url, '', { resetCleared: true });
+                }
                 const injected = await ensureContentScriptInjected(tabId);
                 if (injected) {
                     try {
@@ -1397,6 +1752,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'POPUP_SET_AUTO_SHOW') {
         (async () => {
             await chrome.storage.local.set({ [STORAGE_KEYS.AUTO_SHOW_PANEL]: !!message.enabled });
+            const state = await getPopupState(message.tabId);
+            sendResponse(state);
+        })();
+        return true;
+    }
+
+    if (message.type === 'POPUP_SET_AVD_ENABLED') {
+        (async () => {
+            const avdEnabled = !!message.enabled;
+            await chrome.storage.local.set({ [STORAGE_KEYS.AVD_ENABLED]: avdEnabled });
+            const settings = await getSettings();
+            if (settings.globalEnabled) {
+                const tabs = await chrome.tabs.query({});
+                await Promise.all(tabs.map(async (tab) => {
+                    if (!tab.id) return;
+                    try {
+                        await chrome.tabs.sendMessage(tab.id, {
+                            type: 'SETTINGS_UPDATED',
+                            avdEnabled: settings.avdEnabled,
+                            autoShowPanel: settings.autoShowPanel
+                        }, { frameId: 0 });
+                    } catch (e) {}
+                }));
+            }
             const state = await getPopupState(message.tabId);
             sendResponse(state);
         })();
@@ -1426,10 +1805,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (settings.globalEnabled && message.tabId) {
                 const check = await isSnifferEnabledForTab(message.tabId);
                 if (check.active) {
+                    if (getYouTubeVideoInfo(check.url).isYouTube) {
+                        await syncYouTubeTabState(message.tabId, check.url, '', { resetCleared: true });
+                    }
                     const injected = await ensureContentScriptInjected(message.tabId);
                     if (injected) {
                         const streams = await getTabStreams(message.tabId);
-                        if (streams.length === 0) {
+                        if (streams.length === 0 && !getYouTubeVideoInfo(check.url).isYouTube) {
                             await chrome.storage.session.set({ [`midpage_tab_${message.tabId}`]: true });
                         }
                         try {
@@ -1444,17 +1826,75 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return true;
     }
 
-    // --- Content Script Messages ---
+    // --- Content Script & AVD Messages ---
+    if (message.type === 'AVD_PING') {
+        (async () => {
+            const targetTabId = senderTabId || message.tabId;
+            if (targetTabId) {
+                const check = await isSnifferEnabledForTab(targetTabId, sender?.tab?.url || '');
+                if (!check.active || !check.settings.avdEnabled) {
+                    sendResponse({ online: false, ignored: true, disabled: !check.settings.avdEnabled });
+                    return;
+                }
+            } else {
+                const settings = await getSettings();
+                if (!settings.globalEnabled || !settings.avdEnabled) {
+                    sendResponse({ online: false, ignored: true, disabled: !settings.avdEnabled });
+                    return;
+                }
+            }
+            const pingRes = await pingAVD();
+            sendResponse(pingRes);
+        })();
+        return true;
+    }
+
+    if (message.type === 'AVD_DOWNLOAD') {
+        (async () => {
+            const targetTabId = senderTabId || message.tabId;
+            if (!targetTabId) {
+                sendResponse({ ok: false, error: 'No active tab' });
+                return;
+            }
+            const check = await isSnifferEnabledForTab(targetTabId, sender?.tab?.url || '');
+            if (!check.active) {
+                sendResponse({ ok: false, error: 'Sniffer is paused on this site' });
+                return;
+            }
+            if (!check.settings.avdEnabled) {
+                sendResponse({ ok: false, disabled: true, error: 'AVD integration is disabled in Settings' });
+                return;
+            }
+
+            const result = await sendToAVD({
+                url: message.url,
+                title: message.title || '',
+                format: message.format || 'auto',
+                referer: message.referer || check.url || ''
+            });
+
+            if (result.protocolUrl) {
+                const launchRes = await launchAVDProtocol(result.protocolUrl);
+                sendResponse(launchRes);
+                return;
+            }
+
+            sendResponse(result);
+        })();
+        return true;
+    }
+
     if (message.type === 'GET_SNIFFER_STATE') {
         if (!senderTabId) {
-            sendResponse({ active: false, autoShowPanel: false });
+            sendResponse({ active: false, autoShowPanel: false, avdEnabled: false });
             return;
         }
         (async () => {
             const check = await isSnifferEnabledForTab(senderTabId, sender?.tab?.url || '');
             sendResponse({
                 active: check.active,
-                autoShowPanel: check.settings.autoShowPanel
+                autoShowPanel: check.settings.autoShowPanel,
+                avdEnabled: check.settings.avdEnabled
             });
         })();
         return true;
@@ -1462,21 +1902,43 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (message.type === 'GET_TAB_STREAMS') {
         if (!senderTabId) {
-            sendResponse({ active: false, streams: [], autoShowPanel: false });
+            sendResponse({ active: false, streams: [], autoShowPanel: false, avdEnabled: false });
             return;
         }
         (async () => {
-            const check = await isSnifferEnabledForTab(senderTabId, sender?.tab?.url || '');
+            const tabUrl = sender?.tab?.url || '';
+            const check = await isSnifferEnabledForTab(senderTabId, tabUrl);
             if (!check.active) {
-                sendResponse({ active: false, streams: [], autoShowPanel: false });
+                sendResponse({ active: false, streams: [], autoShowPanel: false, avdEnabled: false });
                 return;
+            }
+            const effectiveUrl = check.url || tabUrl;
+            if (getYouTubeVideoInfo(effectiveUrl).isYouTube) {
+                await syncYouTubeTabState(senderTabId, effectiveUrl, sender?.tab?.title || '', { skipBroadcast: true });
             }
             const streams = await getTabStreams(senderTabId);
             sendResponse({
                 active: true,
                 streams,
-                autoShowPanel: check.settings.autoShowPanel
+                autoShowPanel: check.settings.autoShowPanel,
+                avdEnabled: check.settings.avdEnabled
             });
+        })();
+        return true;
+    }
+
+    if (message.type === 'PAGE_URL_CHANGED') {
+        if (!senderTabId || (sender?.frameId !== undefined && sender.frameId !== 0)) {
+            sendResponse({ success: false });
+            return;
+        }
+        (async () => {
+            const nextUrl = message.url || sender?.tab?.url || '';
+            const nextTitle = message.title || sender?.tab?.title || '';
+            if (getYouTubeVideoInfo(nextUrl).isYouTube) {
+                await syncYouTubeTabState(senderTabId, nextUrl, nextTitle);
+            }
+            sendResponse({ success: true });
         })();
         return true;
     }
@@ -1487,7 +1949,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return;
         }
         (async () => {
-            await clearTabStreams(senderTabId);
+            await clearTabStreams(senderTabId, { markYouTubeCleared: true });
             sendResponse({ success: true });
         })();
         return true;
@@ -1500,13 +1962,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             return;
         }
         (async () => {
-            const check = await isSnifferEnabledForTab(senderTabId, sender?.tab?.url || '');
-            if (!check.active) {
+            const pageTitle = sender?.tab?.title || '';
+            const pageUrl = sender?.tab?.url || '';
+            if (getYouTubeVideoInfo(url).isYouTube || getYouTubeVideoInfo(pageUrl).isYouTube) {
                 sendResponse({ success: false, ignored: true });
                 return;
             }
-            const pageTitle = sender?.tab?.title || '';
-            const pageUrl = sender?.tab?.url || '';
+            const check = await isSnifferEnabledForTab(senderTabId, pageUrl);
+            if (!check.active || getYouTubeVideoInfo(check.url).isYouTube) {
+                sendResponse({ success: false, ignored: true });
+                return;
+            }
             if (isM3U8Url(url)) {
                 await processStreamUrl(senderTabId, url, pageTitle, pageUrl);
             } else if (!isSegmentUrl(url)) {
@@ -1532,7 +1998,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         (async () => {
-            const check = await isSnifferEnabledForTab(senderTabId, sender?.tab?.url || '');
+            const tabUrl = sender?.tab?.url || '';
+            const ytPage = getYouTubeVideoInfo(tabUrl);
+            if (ytPage.isYouTube && !ytPage.isVideoPage) {
+                sendResponse({ success: false, ignored: true });
+                return;
+            }
+            const check = await isSnifferEnabledForTab(senderTabId, tabUrl);
             if (!check.active) {
                 sendResponse({ success: false, ignored: true });
                 return;
@@ -1560,7 +2032,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     );
 
                     let shouldUpdate = false;
-                    if (hasExplicitHttpSrc) {
+                    if (s.isPageLink) {
+                        shouldUpdate = true;
+                    } else if (hasExplicitHttpSrc) {
                         shouldUpdate = srcMatch;
                     } else if (s.isHls !== false) {
                         const hasKnownMismatch = duration > 0 && s.duration > 0 && Math.abs(s.duration - duration) > 3;
@@ -1573,22 +2047,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                     }
 
                     if (shouldUpdate) {
-                        if ((!s.duration || s.duration === 0) && duration > 0) {
+                        if (duration > 0 && ((!s.duration || s.duration === 0) || (s.isPageLink && Math.abs(s.duration - duration) > 1))) {
                             s.duration = duration;
                             s.formattedDuration = formatDuration(duration);
                             updated = true;
                         }
 
                         s.variants.forEach(v => {
-                            if (!v.isAudio && (!v.resolution || v.resolution.includes('~') || v.resolution === 'Direct Stream')) {
+                            if (!v.isAudio && (
+                                (!v.resolution || v.resolution.includes('~') || v.resolution === 'Direct Stream') ||
+                                (s.isPageLink && v.resolution !== resolution)
+                            )) {
                                 v.resolution = resolution;
                                 v.resolutionLabel = resolution;
-                                if ((!v.duration || v.duration === 0) && duration > 0) {
+                                if (duration > 0 && ((!v.duration || v.duration === 0) || (s.isPageLink && Math.abs(v.duration - duration) > 1))) {
                                     v.duration = duration;
                                     v.formattedDuration = formatDuration(duration);
                                 }
                                 const activeDur = v.duration || duration || s.duration;
-                                if (activeDur > 0) {
+                                if (!s.isPageLink && activeDur > 0) {
                                     if (s.isHls === false && v.estimatedBytes > 0) {
                                         v.bandwidth = Math.round((v.estimatedBytes * 8) / activeDur);
                                         v.formattedBitrate = formatBitrate(v.bandwidth);
@@ -1620,7 +2097,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 try {
                     await chrome.tabs.sendMessage(
                         senderTabId,
-                        { type: 'STREAMS_UPDATED', streams: result.streams, autoShowPanel: check.settings.autoShowPanel },
+                        {
+                            type: 'STREAMS_UPDATED',
+                            streams: result.streams,
+                            autoShowPanel: check.settings.autoShowPanel,
+                            avdEnabled: check.settings.avdEnabled
+                        },
                         { frameId: 0 }
                     );
                 } catch (e) {}
@@ -1640,7 +2122,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 
 // Reset streams when navigating across different domains, and keep icon/script status synced
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-    if (changeInfo.status !== 'loading' && !changeInfo.url && changeInfo.status !== 'complete') {
+    if (changeInfo.status !== 'loading' && !changeInfo.url && changeInfo.status !== 'complete' && !changeInfo.title) {
         return;
     }
 
@@ -1668,9 +2150,18 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
             }
         }
 
+        if (currentUrl && getYouTubeVideoInfo(currentUrl).isYouTube) {
+            await syncYouTubeTabState(tabId, currentUrl, tab?.title || '', {
+                resetCleared: !changeInfo.url
+            });
+        }
+
         const streams = await getTabStreams(tabId);
         await updateTabActionAppearance(tabId, currentUrl, settings, streams.length);
-    } else if (changeInfo.status === 'complete' && currentUrl) {
+    } else if ((changeInfo.url || changeInfo.status === 'complete' || changeInfo.title) && currentUrl) {
+        if (getYouTubeVideoInfo(currentUrl).isYouTube) {
+            await syncYouTubeTabState(tabId, currentUrl, changeInfo.title || tab?.title || '');
+        }
         const status = evaluateUrlStatus(currentUrl, settings);
         const streams = status.active ? await getTabStreams(tabId) : [];
         await updateTabActionAppearance(tabId, currentUrl, settings, streams.length);

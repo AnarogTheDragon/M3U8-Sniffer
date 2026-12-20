@@ -91,6 +91,16 @@
             <span id="btn-toggle-panel-label">Show floating panel</span>
           </button>
 
+          <button type="button" class="action-btn action-btn-avd" id="btn-avd-page" hidden>
+            <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span class="action-btn-text" id="btn-avd-page-label">Download page via AVD</span>
+            <span class="avd-badge" id="avd-status-badge" hidden>Offline</span>
+          </button>
+
           <button type="button" class="action-btn" id="btn-reload-page">
             <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
@@ -131,6 +141,20 @@
         <input
           type="checkbox"
           id="auto-show-toggle"
+          class="mini-switch"
+          switch
+          role="switch"
+        >
+      </div>
+
+      <div class="setting-row">
+        <label class="setting-label" for="avd-enabled-toggle">
+          <span class="setting-name">AVD downloader integration</span>
+          <span class="setting-desc">Show "Download via AVD" buttons (requires AVD app)</span>
+        </label>
+        <input
+          type="checkbox"
+          id="avd-enabled-toggle"
           class="mini-switch"
           switch
           role="switch"

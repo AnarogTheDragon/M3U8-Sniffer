@@ -23,6 +23,9 @@ const el = {
   siteToggleSub: document.getElementById('site-toggle-sub'),
   btnTogglePanel: document.getElementById('btn-toggle-panel'),
   btnTogglePanelLabel: document.getElementById('btn-toggle-panel-label'),
+  btnAvdPage: document.getElementById('btn-avd-page'),
+  btnAvdPageLabel: document.getElementById('btn-avd-page-label'),
+  avdStatusBadge: document.getElementById('avd-status-badge'),
   btnReloadPage: document.getElementById('btn-reload-page'),
   btnClearStreams: document.getElementById('btn-clear-streams'),
   btnClearLabel: document.getElementById('btn-clear-label'),
@@ -30,6 +33,7 @@ const el = {
   btnSettings: document.getElementById('btn-settings'),
   btnBackMain: document.getElementById('btn-back-main'),
   autoShowToggle: document.getElementById('auto-show-toggle'),
+  avdEnabledToggle: document.getElementById('avd-enabled-toggle'),
   disabledSitesList: document.getElementById('disabled-sites-list'),
   disabledEmpty: document.getElementById('disabled-empty'),
   btnClearDisabledSites: document.getElementById('btn-clear-disabled-sites')
@@ -97,6 +101,7 @@ function renderState(state) {
 
   el.globalToggle.checked = !!state.globalEnabled;
   el.autoShowToggle.checked = !!state.autoShowPanel;
+  el.avdEnabledToggle.checked = !!state.avdEnabled;
 
   // Header status dot + hero readout
   el.headerDot.classList.remove('is-active', 'is-paused');
@@ -155,9 +160,20 @@ function renderState(state) {
 
   // Page action buttons
   const canControlTab = !!state.activeForTab;
+  const avdEnabled = !!state.avdEnabled;
+  const canAvdPage = avdEnabled && canControlTab && /^https?:\/\//i.test(state.tabUrl || '');
   el.btnTogglePanel.disabled = !canControlTab;
+  el.btnAvdPage.hidden = !avdEnabled;
+  el.btnAvdPage.disabled = !canAvdPage;
   el.btnReloadPage.disabled = !canControlTab;
   el.btnClearStreams.disabled = !canControlTab || state.streamsCount === 0;
+
+  if (!canAvdPage) {
+    el.avdStatusBadge.hidden = true;
+    el.avdStatusBadge.classList.remove('is-online');
+  } else {
+    refreshAvdStatus();
+  }
 
   if (canControlTab && state.panelVisible && !state.panelMinimized) {
     el.btnTogglePanelLabel.textContent = 'Hide floating panel';
@@ -173,9 +189,31 @@ function renderState(state) {
   const pausedCount = Array.isArray(state.disabledSites) ? state.disabledSites.length : 0;
   el.footerMeta.textContent = pausedCount > 0
     ? `${pausedCount} paused ${pausedCount === 1 ? 'site' : 'sites'}`
-    : 'M3U8 Sniffer v2.2.0';
+    : 'M3U8 Sniffer v2.3.0';
 
   renderDisabledSitesList(state.disabledSites);
+}
+
+let avdFeedbackTimer = null;
+
+async function refreshAvdStatus() {
+  if (!currentState?.avdEnabled || !currentState?.activeForTab || !/^https?:\/\//i.test(currentState.tabUrl || '')) {
+    el.avdStatusBadge.hidden = true;
+    return;
+  }
+  const res = await sendMessageSafe({ type: 'AVD_PING', tabId: activeTabId });
+  if (!currentState?.avdEnabled || !currentState?.activeForTab) {
+    el.avdStatusBadge.hidden = true;
+    return;
+  }
+  el.avdStatusBadge.hidden = false;
+  if (res?.online) {
+    el.avdStatusBadge.textContent = 'Online';
+    el.avdStatusBadge.classList.add('is-online');
+  } else {
+    el.avdStatusBadge.textContent = 'Offline';
+    el.avdStatusBadge.classList.remove('is-online');
+  }
 }
 
 async function sendMessageSafe(payload) {
@@ -245,6 +283,76 @@ function attachListeners() {
     }
   });
 
+  el.btnAvdPage.addEventListener('click', async () => {
+    if (!activeTabId || !currentState?.avdEnabled || !currentState?.activeForTab || !/^https?:\/\//i.test(currentState.tabUrl || '')) {
+      return;
+    }
+
+    const resetFeedback = () => {
+      el.btnAvdPage.classList.remove('is-queued', 'is-duplicate', 'is-launched', 'is-error');
+    };
+
+    if (avdFeedbackTimer) {
+      clearTimeout(avdFeedbackTimer);
+      avdFeedbackTimer = null;
+    }
+
+    resetFeedback();
+    el.btnAvdPage.disabled = true;
+    el.btnAvdPageLabel.textContent = 'Sending to AVD…';
+
+    const res = await sendMessageSafe({
+      type: 'AVD_DOWNLOAD',
+      tabId: activeTabId,
+      url: currentState.tabUrl,
+      title: currentState.tabTitle || '',
+      format: 'auto',
+      referer: currentState.tabUrl
+    });
+
+    const stillActive = !!currentState?.avdEnabled && !!currentState?.activeForTab && /^https?:\/\//i.test(currentState.tabUrl || '');
+    el.btnAvdPage.disabled = !stillActive;
+    resetFeedback();
+
+    if (res?.ok) {
+      if (res.launched) {
+        el.btnAvdPage.classList.add('is-launched');
+        el.btnAvdPageLabel.textContent = '✔ Launching AVD…';
+      } else if (res.duplicates > 0 && !(res.queued > 0)) {
+        el.btnAvdPage.classList.add('is-duplicate');
+        el.btnAvdPageLabel.textContent = 'Duplicate';
+        el.avdStatusBadge.hidden = false;
+        el.avdStatusBadge.textContent = 'Online';
+        el.avdStatusBadge.classList.add('is-online');
+      } else if (res.queued > 0) {
+        el.btnAvdPage.classList.add('is-queued');
+        el.btnAvdPageLabel.textContent = res.paused ? '✔ Queued (Paused)' : '✔ Queued';
+        el.avdStatusBadge.hidden = false;
+        el.avdStatusBadge.textContent = 'Online';
+        el.avdStatusBadge.classList.add('is-online');
+      } else if (res.status === 'pending') {
+        el.btnAvdPage.classList.add('is-launched');
+        el.btnAvdPageLabel.textContent = '✔ Pending…';
+      } else if (res.invalid > 0) {
+        el.btnAvdPage.classList.add('is-error');
+        el.btnAvdPageLabel.textContent = '✕ Invalid URL';
+      } else {
+        el.btnAvdPage.classList.add('is-queued');
+        el.btnAvdPageLabel.textContent = '✔ Queued';
+      }
+    } else {
+      el.btnAvdPage.classList.add('is-error');
+      el.btnAvdPageLabel.textContent = '✕ Failed';
+      el.btnAvdPage.title = res?.error || 'Failed to send to AVD';
+    }
+
+    avdFeedbackTimer = setTimeout(() => {
+      resetFeedback();
+      el.btnAvdPageLabel.textContent = 'Download page via AVD';
+      el.btnAvdPage.title = '';
+    }, 2200);
+  });
+
   el.btnReloadBanner.addEventListener('click', reloadCurrentTab);
   el.btnReloadPage.addEventListener('click', reloadCurrentTab);
 
@@ -270,6 +378,15 @@ function attachListeners() {
     const updated = await sendMessageSafe({
       type: 'POPUP_SET_AUTO_SHOW',
       enabled: el.autoShowToggle.checked,
+      tabId: activeTabId
+    });
+    if (updated) renderState(updated);
+  });
+
+  el.avdEnabledToggle.addEventListener('change', async () => {
+    const updated = await sendMessageSafe({
+      type: 'POPUP_SET_AVD_ENABLED',
+      enabled: el.avdEnabledToggle.checked,
       tabId: activeTabId
     });
     if (updated) renderState(updated);

@@ -16,20 +16,21 @@ A lightweight, zero-overhead **Manifest V3** Chrome extension that detects `.m3u
   - Network sniffing and response header inspection exit immediately without fetching or storing anything.
   - Any active floating panel, DOM observers, DNR rules, and tab session data are immediately deleted without saving progress.
 - **Per-Website Toggle (`On this website`)**: Pause or enable detection for specific domains (such as `www.youtube.com`) while keeping sniffing active elsewhere.
-- **Quick Controls & Settings**: Show/hide the floating panel, reload and rescan a tab if switched on mid-page, clear detected streams, toggle auto-open behavior, and manage paused websites.
+- **Quick Controls & Settings**: Show/hide the floating panel, reload and rescan a tab if switched on mid-page, clear detected streams, toggle auto-open behavior, opt into **AVD downloader integration** (off by default in Settings) to send pages via **Download page via AVD**, and manage paused websites.
 - **Visual Toolbar Icon**: Displays the active purple icon when sniffing and a dimmed slate icon when off or paused on the active site.
 
 ### Media Detection & Metadata
 - **Multi-Format Detection**:
   - **HLS (`.m3u8`)**: Master adaptive playlists and direct media playlists (including X/Twitter, Bluesky `video.bsky.app`, and extensionless `mpegurl` endpoints).
   - **Direct & Script-Proxied Media**: Progressive `.mp4`, `.webm`, `.mov`, `.m4v`, audio files (`.mp3`, `.m4a`, `.ogg`, `.flac`, etc.), X GIF `.mp4`s, and dynamic `type: media` endpoints (e.g. `remote_control.php?...mp4`).
+  - **Smart YouTube Handling**: Ignores feed/homepage UI audio clutter on YouTube browse pages, and when watching a YouTube video (`/watch?v=...`, `/shorts/...`, `/live/...`) adds a clean **Video Link** entry with **Copy Video Link** (exact address bar URL) and optional compact **AVD** download action.
 - **Smart Deduplication & Grouping**: Collapses HTTP redirects, token refreshes, HTTP `206` range requests, and Master + variant renditions into one card per video, sorting qualities highest resolution first.
 - **Rich Metadata**: Displays duration (or `LIVE`), exact or estimated file size (`Content-Range`, `Content-Length`, MP4 headers, or segment probes), and decoded pixel resolution (`1920x1080`, `1280x720`, etc.).
 
 ### Floating In-Page Panel
 - **Draggable & Minimizable**: Drag anywhere on the viewport (position persists across refreshes; double-click header to reset) or collapse to a compact floating pill.
 - **Filtering & Sorting**: Filter by **Type** (`All` / `Video` / `Audio`), **Min W (px)**, **Min H (px)**, and **Min Dur (s)**, and sort by **Newest**, **Duration**, **Size**, or **Resolution**.
-- **One-Click Actions**: Select quality chips and click **Copy M3U8** / **Copy MP4**, **Copy Master**, or **↗ Open** for direct files.
+- **One-Click Actions**: Select quality chips and click **Copy M3U8** / **Copy MP4** / **Copy Video Link**, **Copy Master**, **↗ Open** (for direct files), or (when **AVD downloader integration** is enabled in Settings) the compact **AVD** card button and the **Download page** button in the panel header to queue downloads directly in your local AVD app (with automatic `avd://` launch fallback when AVD isn't running yet).
 - **Isolated Shadow DOM**: Styles stay completely isolated from the host webpage.
 
 ---
@@ -37,7 +38,7 @@ A lightweight, zero-overhead **Manifest V3** Chrome extension that detects `.m3u
 ## Installation
 
 ### Option 1: Download Release `.zip` (Recommended)
-1. Download `M3U8-Sniffer-v2.2.0.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
+1. Download `M3U8-Sniffer-v2.3.0.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
 2. Extract the `.zip` archive to a folder on your computer.
 3. Open Google Chrome and go to `chrome://extensions`.
 4. Enable **Developer mode** (top-right toggle).
