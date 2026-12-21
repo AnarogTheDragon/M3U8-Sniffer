@@ -16,6 +16,8 @@ const el = {
   powerStatusHint: document.getElementById('power-status-hint'),
   reloadBanner: document.getElementById('reload-banner'),
   btnReloadBanner: document.getElementById('btn-reload-banner'),
+  permissionBanner: document.getElementById('permission-banner'),
+  btnGrantPermission: document.getElementById('btn-grant-permission'),
   streamsPill: document.getElementById('streams-pill'),
   siteToggleRow: document.getElementById('site-toggle-row'),
   siteToggle: document.getElementById('site-toggle'),
@@ -45,7 +47,7 @@ function getHeaderDisplayName(state) {
   try {
     const parsed = new URL(state.tabUrl);
     if (parsed.protocol === 'file:') return 'Local file';
-    if (parsed.protocol === 'chrome:' || parsed.protocol === 'edge:' || parsed.protocol === 'about:') {
+    if (parsed.protocol === 'chrome:' || parsed.protocol === 'edge:' || parsed.protocol === 'about:' || parsed.protocol === 'moz-extension:' || parsed.protocol === 'chrome-extension:') {
       return 'Browser page';
     }
     return parsed.hostname || parsed.protocol.replace(':', '');
@@ -107,10 +109,17 @@ function renderState(state) {
   el.headerDot.classList.remove('is-active', 'is-paused');
   el.powerStatusText.classList.remove('is-active', 'is-paused', 'is-off');
 
+  const needsPermission = !!state.globalEnabled && !!state.inspectable && state.hostPermissionGranted === false;
+
   if (!state.globalEnabled) {
     el.powerStatusText.textContent = 'Off';
     el.powerStatusText.classList.add('is-off');
     el.powerStatusHint.textContent = 'Idle — zero scanning or RAM use';
+  } else if (needsPermission) {
+    el.headerDot.classList.add('is-paused');
+    el.powerStatusText.textContent = 'Permission needed';
+    el.powerStatusText.classList.add('is-paused');
+    el.powerStatusHint.textContent = 'Grant site access above to enable sniffing';
   } else if (state.inspectable && !state.siteEnabled) {
     el.headerDot.classList.add('is-paused');
     el.powerStatusText.textContent = 'Paused on this site';
@@ -127,8 +136,9 @@ function renderState(state) {
     el.powerStatusHint.textContent = 'Sniffing video & .m3u8 streams on this tab';
   }
 
-  // Mid-page reload banner
-  el.reloadBanner.hidden = !state.needsReloadHint;
+  // Permission & mid-page reload banners
+  el.permissionBanner.hidden = !needsPermission;
+  el.reloadBanner.hidden = needsPermission || !state.needsReloadHint;
 
   // Stream count badge
   if (state.activeForTab) {
@@ -159,7 +169,7 @@ function renderState(state) {
   }
 
   // Page action buttons
-  const canControlTab = !!state.activeForTab;
+  const canControlTab = !!state.activeForTab && state.hostPermissionGranted !== false;
   const avdEnabled = !!state.avdEnabled;
   const canAvdPage = avdEnabled && canControlTab && /^https?:\/\//i.test(state.tabUrl || '');
   el.btnTogglePanel.disabled = !canControlTab;
@@ -189,7 +199,7 @@ function renderState(state) {
   const pausedCount = Array.isArray(state.disabledSites) ? state.disabledSites.length : 0;
   el.footerMeta.textContent = pausedCount > 0
     ? `${pausedCount} paused ${pausedCount === 1 ? 'site' : 'sites'}`
-    : 'M3U8 Sniffer v2.3.0';
+    : 'M3U8 Sniffer v2.4.0';
 
   renderDisabledSitesList(state.disabledSites);
 }
@@ -355,6 +365,27 @@ function attachListeners() {
 
   el.btnReloadBanner.addEventListener('click', reloadCurrentTab);
   el.btnReloadPage.addEventListener('click', reloadCurrentTab);
+
+  el.btnGrantPermission.addEventListener('click', async () => {
+    if (!chrome.permissions?.request) return;
+    let granted = false;
+    try {
+      granted = await chrome.permissions.request({ origins: ['<all_urls>'] });
+    } catch (e) {
+      if (currentState?.tabUrl) {
+        try {
+          const parsed = new URL(currentState.tabUrl);
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            granted = await chrome.permissions.request({ origins: [`${parsed.origin}/*`] });
+          }
+        } catch (err) {}
+      }
+    }
+    if (granted && activeTabId) {
+      const updated = await sendMessageSafe({ type: 'POPUP_RESCAN_TAB', tabId: activeTabId });
+      if (updated) renderState(updated);
+    }
+  });
 
   el.btnClearStreams.addEventListener('click', async () => {
     if (!activeTabId) return;

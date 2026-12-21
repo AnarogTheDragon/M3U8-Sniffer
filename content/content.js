@@ -385,6 +385,8 @@
                         padding: 8px 10px;
                         max-height: 440px;
                         overflow-y: auto;
+                        scrollbar-width: thin;
+                        scrollbar-color: #2d3139 #131418;
                         display: flex;
                         flex-direction: column;
                         gap: 7px;

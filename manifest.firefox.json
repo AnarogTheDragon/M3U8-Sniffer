@@ -1,0 +1,47 @@
+{
+  "manifest_version": 3,
+  "name": "M3U8 Sniffer",
+  "version": "2.4.0",
+  "description": "Intercepts and parses .m3u8, MP4, WebM, and hidden media streams with duration, size, resolution, a draggable floating panel, and an instant on/off popup.",
+  "permissions": [
+    "webRequest",
+    "storage",
+    "tabs",
+    "declarativeNetRequest",
+    "scripting"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": [
+      "background/service-worker.js"
+    ],
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "M3U8 Sniffer",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "m3u8-sniffer@anarogthedragon.github.io",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": [
+          "none"
+        ]
+      }
+    }
+  }
+}

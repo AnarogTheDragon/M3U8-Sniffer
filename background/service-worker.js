@@ -102,6 +102,7 @@ export function isInspectableUrl(url) {
         if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
             if (parsed.hostname === 'chromewebstore.google.com') return false;
             if (parsed.hostname === 'chrome.google.com' && parsed.pathname.startsWith('/webstore')) return false;
+            if (parsed.hostname === 'addons.mozilla.org') return false;
             return true;
         }
         if (parsed.protocol === 'file:') {
@@ -218,13 +219,18 @@ async function syncContentScriptRegistration() {
         try {
             await chrome.scripting.registerContentScripts([scriptDef]);
         } catch (err) {
-            // Fallback without excludeMatches if any stored host pattern is invalid;
+            // Fallback without excludeMatches / matchOriginAsFallback if unsupported or invalid;
             // content.js still validates state with the service worker on startup.
             delete scriptDef.excludeMatches;
             try {
                 await chrome.scripting.registerContentScripts([scriptDef]);
             } catch (fallbackErr) {
-                console.warn('M3U8 Sniffer: Failed to register dynamic content script:', fallbackErr);
+                delete scriptDef.matchOriginAsFallback;
+                try {
+                    await chrome.scripting.registerContentScripts([scriptDef]);
+                } catch (finalErr) {
+                    console.warn('M3U8 Sniffer: Failed to register dynamic content script:', finalErr);
+                }
             }
         }
     });
@@ -250,11 +256,36 @@ async function clearAllSessionDnrRules() {
     } catch (e) {}
 }
 
+function getExtensionInitiatorDomain() {
+    try {
+        if (typeof chrome.runtime?.getURL === 'function') {
+            const host = new URL(chrome.runtime.getURL('')).hostname;
+            if (host) return host;
+        }
+    } catch (e) {}
+    return chrome.runtime?.id || '';
+}
+
+async function hasHostPermissionForUrl(url) {
+    if (!url || !chrome.permissions?.contains) return true;
+    try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return true;
+        }
+        return await chrome.permissions.contains({ origins: [`${parsed.origin}/*`] });
+    } catch (e) {
+        return true;
+    }
+}
+
 // Dynamic DNR rule helper to ensure extension fetches carry proper Referer & Origin for protected CDNs
-// Never applies to loopback (127.0.0.1 / localhost) so local AVD calls keep their chrome-extension:// Origin
+// Never applies to loopback (127.0.0.1 / localhost) so local AVD calls keep their extension Origin
 async function configureRefererRule(tabId, pageUrl) {
     if (!chrome.declarativeNetRequest || !pageUrl) return;
     try {
+        const initiatorDomain = getExtensionInitiatorDomain();
+        if (!initiatorDomain) return;
         const pageOrigin = new URL(pageUrl).origin;
         const ruleId = 1000 + (tabId % 1000);
         await chrome.declarativeNetRequest.updateSessionRules({
@@ -270,7 +301,7 @@ async function configureRefererRule(tabId, pageUrl) {
                     ]
                 },
                 condition: {
-                    initiatorDomains: [chrome.runtime.id],
+                    initiatorDomains: [initiatorDomain],
                     excludedRequestDomains: ['127.0.0.1', 'localhost'],
                     resourceTypes: ['xmlhttprequest', 'other']
                 }
@@ -1046,12 +1077,15 @@ async function getPopupState(tabId) {
 
     const tabUrl = tab?.url || '';
     const { inspectable, hostname, siteEnabled, active } = evaluateUrlStatus(tabUrl, settings);
+    const hostPermissionGranted = settings.globalEnabled && inspectable
+        ? await hasHostPermissionForUrl(tabUrl)
+        : true;
     let streams = [];
     let midpage = false;
     let panelVisible = false;
     let panelMinimized = false;
 
-    if (active && tab?.id) {
+    if (active && tab?.id && hostPermissionGranted) {
         if (getYouTubeVideoInfo(tabUrl).isYouTube) {
             await syncYouTubeTabState(tab.id, tabUrl, tab?.title || '');
         }
@@ -1081,11 +1115,12 @@ async function getPopupState(tabId) {
         hostname,
         inspectable,
         siteEnabled,
+        hostPermissionGranted,
         activeForTab: active,
         streamsCount: streams.length,
         panelVisible,
         panelMinimized,
-        needsReloadHint: active && streams.length === 0 && midpage
+        needsReloadHint: hostPermissionGranted && active && streams.length === 0 && midpage
     };
 }
 
@@ -1093,7 +1128,7 @@ function isM3U8Url(url) {
     if (!url || typeof url !== 'string') return false;
     try {
         const parsed = new URL(url);
-        if (parsed.protocol === 'chrome-extension:' || parsed.protocol === 'chrome:') {
+        if (parsed.protocol === 'chrome-extension:' || parsed.protocol === 'moz-extension:' || parsed.protocol === 'chrome:' || parsed.protocol === 'about:') {
             return false;
         }
 
@@ -1731,6 +1766,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === 'POPUP_RESCAN_TAB') {
         (async () => {
             const tabId = message.tabId;
+            await syncContentScriptRegistration();
             const check = await isSnifferEnabledForTab(tabId);
             if (check.active) {
                 if (getYouTubeVideoInfo(check.url).isYouTube) {

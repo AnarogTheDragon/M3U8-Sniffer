@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "M3U8 Sniffer",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Intercepts and parses .m3u8, MP4, WebM, and hidden media streams with duration, size, resolution, a draggable floating panel, and an instant on/off popup.",
   "permissions": [
     "webRequest",

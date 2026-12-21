@@ -1,10 +1,11 @@
 # M3U8 Sniffer
 
-[![Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-4f46e5)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
+[![Manifest V3](https://img.shields.io/badge/Manifest-V3-4f46e5)](https://developer.chrome.com/docs/extensions/develop/migrate/what-is-mv3)
+[![Browsers](https://img.shields.io/badge/Chrome%20%26%20Firefox-Desktop-orange)](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest)
 [![Release](https://img.shields.io/github/v/release/AnarogTheDragon/M3U8-Sniffer?color=6366f1)](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](LICENSE)
 
-A lightweight, zero-overhead **Manifest V3** Chrome extension that detects `.m3u8` (HLS) streams, direct `.mp4`/`.webm`/audio files, X (Twitter) GIF videos, and script-proxied media links—presented in a clean, draggable Shadow DOM panel with a toolbar ON/OFF popup.
+A lightweight, zero-overhead **Manifest V3** browser extension for **Google Chrome** and **Mozilla Firefox (Desktop)** that detects `.m3u8` (HLS) streams, direct `.mp4`/`.webm`/audio files, X (Twitter) GIF videos, and script-proxied media links—presented in a clean, draggable Shadow DOM panel with a toolbar ON/OFF popup.
 
 ---
 
@@ -37,18 +38,27 @@ A lightweight, zero-overhead **Manifest V3** Chrome extension that detects `.m3u
 
 ## Installation
 
-### Option 1: Download Release `.zip` (Recommended)
-1. Download `M3U8-Sniffer-v2.3.0.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
+### Option 1: Google Chrome (`.zip` Release)
+1. Download `M3U8-Sniffer-chrome-v2.4.0.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
 2. Extract the `.zip` archive to a folder on your computer.
 3. Open Google Chrome and go to `chrome://extensions`.
 4. Enable **Developer mode** (top-right toggle).
 5. Click **Load unpacked** and select the extracted folder.
 
-### Option 2: From Source
+### Option 2: Mozilla Firefox Desktop (Sideload / Temporary `.zip`, Firefox 140+)
+1. Download `M3U8-Sniffer-firefox-v2.4.0.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
+2. Open Firefox and navigate to `about:debugging#/runtime/this-firefox`.
+3. Click **Load Temporary Add-on…** and select `M3U8-Sniffer-firefox-v2.4.0.zip` (or extract it and select its `manifest.json`).
+   *(Note: Standard Firefox unloads temporary add-ons on browser restart; **Firefox Developer Edition** or **Nightly** allows persistent unsigned sideloads with `xpinstall.signatures.required` disabled in `about:config`.)*
+4. If Firefox prompts or restricts `<all_urls>` site access in MV3, approve the permission prompt or click **Allow site access** inside the extension popup.
+
+### Option 3: Build Both `.zip` Packages from Source
 ```bash
 git clone https://github.com/AnarogTheDragon/M3U8-Sniffer.git
+cd M3U8-Sniffer
+node scripts/build-releases.mjs
 ```
-Then open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the cloned `M3U8-Sniffer` folder.
+Then load the repository root (`manifest.json`) in Chrome via **Load unpacked**, or load `dist/M3U8-Sniffer-firefox-v2.4.0.zip` in Firefox via `about:debugging`.
 
 ---
 
@@ -69,7 +79,10 @@ Then open `chrome://extensions`, enable **Developer mode**, click **Load unpacke
 
 ```text
 M3U8-Sniffer/
-├── manifest.json               # Manifest V3 configuration
+├── manifest.json               # Chrome Manifest V3 configuration (service_worker)
+├── manifest.firefox.json       # Firefox Manifest V3 configuration (background.scripts + gecko)
+├── scripts/
+│   └── build-releases.mjs      # Packages Chrome & Firefox .zip archives into dist/
 ├── background/
 │   ├── service-worker.js       # Lifecycle, zero-overhead gating, network listeners, dedup
 │   └── hls-parser.js           # HLS & MP4/direct media parser and metadata extractor
