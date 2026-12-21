@@ -32,23 +32,23 @@ A lightweight, zero-overhead **Manifest V3** browser extension for **Google Chro
 - **Draggable & Minimizable**: Drag anywhere on the viewport (position persists across refreshes; double-click header to reset) or collapse to a compact floating pill.
 - **Filtering & Sorting**: Filter by **Type** (`All` / `Video` / `Audio`), **Min W (px)**, **Min H (px)**, and **Min Dur (s)**, and sort by **Newest**, **Duration**, **Size**, or **Resolution**.
 - **One-Click Actions**: Select quality chips and click **Copy M3U8** / **Copy MP4** / **Copy Video Link**, **Copy Master**, **↗ Open** (for direct files), or (when **AVD downloader integration** is enabled in Settings) the compact **AVD** card button and the **Download page** button in the panel header to queue downloads directly in your local AVD app (with automatic `avd://` launch fallback when AVD isn't running yet).
-- **Isolated Shadow DOM**: Styles stay completely isolated from the host webpage.
+- **Isolated Top-Layer & Self-Healing Shadow DOM**: Styles stay completely isolated from the host webpage, while root (`<html>`) + Top-Layer mounting and a rate-limited DOM guard keep the panel visible across React/SPA `document`-level hydrations (such as logged-out X) and modal overlays.
 
 ---
 
 ## Installation
 
 ### Option 1: Google Chrome (`.zip` Release)
-1. Download `M3U8-Sniffer-chrome-v2.4.0.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
+1. Download `M3U8-Sniffer-chrome-v2.4.1.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
 2. Extract the `.zip` archive to a folder on your computer.
 3. Open Google Chrome and go to `chrome://extensions`.
 4. Enable **Developer mode** (top-right toggle).
 5. Click **Load unpacked** and select the extracted folder.
 
 ### Option 2: Mozilla Firefox Desktop (Sideload / Temporary `.zip`, Firefox 140+)
-1. Download `M3U8-Sniffer-firefox-v2.4.0.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
+1. Download `M3U8-Sniffer-firefox-v2.4.1.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
 2. Open Firefox and navigate to `about:debugging#/runtime/this-firefox`.
-3. Click **Load Temporary Add-on…** and select `M3U8-Sniffer-firefox-v2.4.0.zip` (or extract it and select its `manifest.json`).
+3. Click **Load Temporary Add-on…** and select `M3U8-Sniffer-firefox-v2.4.1.zip` (or extract it and select its `manifest.json`).
    *(Note: Standard Firefox unloads temporary add-ons on browser restart; **Firefox Developer Edition** or **Nightly** allows persistent unsigned sideloads with `xpinstall.signatures.required` disabled in `about:config`.)*
 4. If Firefox prompts or restricts `<all_urls>` site access in MV3, approve the permission prompt or click **Allow site access** inside the extension popup.
 
@@ -58,7 +58,7 @@ git clone https://github.com/AnarogTheDragon/M3U8-Sniffer.git
 cd M3U8-Sniffer
 node scripts/build-releases.mjs
 ```
-Then load the repository root (`manifest.json`) in Chrome via **Load unpacked**, or load `dist/M3U8-Sniffer-firefox-v2.4.0.zip` in Firefox via `about:debugging`.
+Then load the repository root (`manifest.json`) in Chrome via **Load unpacked**, or load `dist/M3U8-Sniffer-firefox-v2.4.1.zip` in Firefox via `about:debugging`.
 
 ---
 

@@ -912,6 +912,9 @@ async function updateTabActionAppearance(tabId, url, settings, streamCount = 0) 
         if (streamCount > 0) {
             await chrome.action.setBadgeText({ tabId, text: String(streamCount) });
             await chrome.action.setBadgeBackgroundColor({ tabId, color: '#6366f1' });
+            if (typeof chrome.action.setBadgeTextColor === 'function') {
+                await chrome.action.setBadgeTextColor({ tabId, color: '#ffffff' });
+            }
         } else {
             await chrome.action.setBadgeText({ tabId, text: '' });
         }

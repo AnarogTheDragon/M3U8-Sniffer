@@ -197,9 +197,10 @@ function renderState(state) {
 
   // Footer info
   const pausedCount = Array.isArray(state.disabledSites) ? state.disabledSites.length : 0;
+  const manifestVersion = chrome.runtime?.getManifest?.()?.version || '2.4.1';
   el.footerMeta.textContent = pausedCount > 0
     ? `${pausedCount} paused ${pausedCount === 1 ? 'site' : 'sites'}`
-    : 'M3U8 Sniffer v2.4.0';
+    : `M3U8 Sniffer v${manifestVersion}`;
 
   renderDisabledSitesList(state.disabledSites);
 }
