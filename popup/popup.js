@@ -36,6 +36,8 @@ const el = {
   btnBackMain: document.getElementById('btn-back-main'),
   autoShowToggle: document.getElementById('auto-show-toggle'),
   avdEnabledToggle: document.getElementById('avd-enabled-toggle'),
+  avdCookiesRow: document.getElementById('avd-cookies-row'),
+  avdCookiesToggle: document.getElementById('avd-cookies-toggle'),
   disabledSitesList: document.getElementById('disabled-sites-list'),
   disabledEmpty: document.getElementById('disabled-empty'),
   btnClearDisabledSites: document.getElementById('btn-clear-disabled-sites')
@@ -104,6 +106,9 @@ function renderState(state) {
   el.globalToggle.checked = !!state.globalEnabled;
   el.autoShowToggle.checked = !!state.autoShowPanel;
   el.avdEnabledToggle.checked = !!state.avdEnabled;
+  el.avdCookiesRow.hidden = !state.avdEnabled;
+  el.avdCookiesToggle.disabled = !state.avdEnabled;
+  el.avdCookiesToggle.checked = !!state.avdSendCookies;
 
   // Header status dot + hero readout
   el.headerDot.classList.remove('is-active', 'is-paused');
@@ -197,7 +202,7 @@ function renderState(state) {
 
   // Footer info
   const pausedCount = Array.isArray(state.disabledSites) ? state.disabledSites.length : 0;
-  const manifestVersion = chrome.runtime?.getManifest?.()?.version || '2.4.1';
+  const manifestVersion = chrome.runtime?.getManifest?.()?.version || '2.5.0';
   el.footerMeta.textContent = pausedCount > 0
     ? `${pausedCount} paused ${pausedCount === 1 ? 'site' : 'sites'}`
     : `M3U8 Sniffer v${manifestVersion}`;
@@ -318,7 +323,8 @@ function attachListeners() {
       url: currentState.tabUrl,
       title: currentState.tabTitle || '',
       format: 'auto',
-      referer: currentState.tabUrl
+      referer: currentState.tabUrl,
+      isPageDownload: true
     });
 
     const stillActive = !!currentState?.avdEnabled && !!currentState?.activeForTab && /^https?:\/\//i.test(currentState.tabUrl || '');
@@ -419,6 +425,15 @@ function attachListeners() {
     const updated = await sendMessageSafe({
       type: 'POPUP_SET_AVD_ENABLED',
       enabled: el.avdEnabledToggle.checked,
+      tabId: activeTabId
+    });
+    if (updated) renderState(updated);
+  });
+
+  el.avdCookiesToggle.addEventListener('change', async () => {
+    const updated = await sendMessageSafe({
+      type: 'POPUP_SET_AVD_SEND_COOKIES',
+      enabled: el.avdCookiesToggle.checked,
       tabId: activeTabId
     });
     if (updated) renderState(updated);

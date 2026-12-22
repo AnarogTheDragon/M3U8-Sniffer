@@ -17,7 +17,7 @@ A lightweight, zero-overhead **Manifest V3** browser extension for **Google Chro
   - Network sniffing and response header inspection exit immediately without fetching or storing anything.
   - Any active floating panel, DOM observers, DNR rules, and tab session data are immediately deleted without saving progress.
 - **Per-Website Toggle (`On this website`)**: Pause or enable detection for specific domains (such as `www.youtube.com`) while keeping sniffing active elsewhere.
-- **Quick Controls & Settings**: Show/hide the floating panel, reload and rescan a tab if switched on mid-page, clear detected streams, toggle auto-open behavior, opt into **AVD downloader integration** (off by default in Settings) to send pages via **Download page via AVD**, and manage paused websites.
+- **Quick Controls & Settings**: Show/hide the floating panel, reload and rescan a tab if switched on mid-page, clear detected streams, toggle auto-open behavior, manage paused websites, and optionally enable **AVD downloader integration** (plus **Send session cookies** for login-gated pages). Both AVD settings are **disabled by default**.
 - **Visual Toolbar Icon**: Displays the active purple icon when sniffing and a dimmed slate icon when off or paused on the active site.
 
 ### Media Detection & Metadata
@@ -36,19 +36,29 @@ A lightweight, zero-overhead **Manifest V3** browser extension for **Google Chro
 
 ---
 
+### Optional AVD Downloader Integration & Session Cookies
+- **Disabled by Default**: Enable **AVD downloader integration** inside the popup **Settings** menu to reveal **Download page** (panel header), **Download page via AVD** (popup), and compact **AVD** card buttons.
+- **Opt-In Session Cookie Forwarding**: Enable **Send session cookies** (off by default, revealed when AVD integration is on) to pass current-site browser session cookies on page downloads for account-restricted videos (such as logged-in YouTube, Bluesky, and X/Twitter).
+  - Supports **Chrome** (including Incognito when allowed) and **Firefox** (including Multi-Account Containers / Private tabs).
+  - On `x.com` / `twitter.com` tabs, merges valid non-expired cookies across both domains cleanly.
+  - **Privacy & Safety**: Cookies are only queried and sent over local loopback `POST http://127.0.0.1:45890/download` when AVD confirms `"cookiesSupported": true`. Direct `.m3u8` / `.mp4` CDN links remain cookieless, `avd://` launch URLs never include cookies, and cookie values are never logged or stored.
+
+---
+
 ## Installation
 
 ### Option 1: Google Chrome (`.zip` Release)
-1. Download `M3U8-Sniffer-chrome-v2.4.1.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
+1. Download `M3U8-Sniffer-chrome-v2.5.0.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
 2. Extract the `.zip` archive to a folder on your computer.
 3. Open Google Chrome and go to `chrome://extensions`.
 4. Enable **Developer mode** (top-right toggle).
 5. Click **Load unpacked** and select the extracted folder.
+   *(Optional: open the extension's **Details** page and enable **Allow in Incognito** if you want detection in Incognito windows.)*
 
 ### Option 2: Mozilla Firefox Desktop (Sideload / Temporary `.zip`, Firefox 140+)
-1. Download `M3U8-Sniffer-firefox-v2.4.1.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
+1. Download `M3U8-Sniffer-firefox-v2.5.0.zip` from the [**Latest Release**](https://github.com/AnarogTheDragon/M3U8-Sniffer/releases/latest).
 2. Open Firefox and navigate to `about:debugging#/runtime/this-firefox`.
-3. Click **Load Temporary Add-on…** and select `M3U8-Sniffer-firefox-v2.4.1.zip` (or extract it and select its `manifest.json`).
+3. Click **Load Temporary Add-on…** and select `M3U8-Sniffer-firefox-v2.5.0.zip` (or extract it and select its `manifest.json`).
    *(Note: Standard Firefox unloads temporary add-ons on browser restart; **Firefox Developer Edition** or **Nightly** allows persistent unsigned sideloads with `xpinstall.signatures.required` disabled in `about:config`.)*
 4. If Firefox prompts or restricts `<all_urls>` site access in MV3, approve the permission prompt or click **Allow site access** inside the extension popup.
 
@@ -58,7 +68,7 @@ git clone https://github.com/AnarogTheDragon/M3U8-Sniffer.git
 cd M3U8-Sniffer
 node scripts/build-releases.mjs
 ```
-Then load the repository root (`manifest.json`) in Chrome via **Load unpacked**, or load `dist/M3U8-Sniffer-firefox-v2.4.1.zip` in Firefox via `about:debugging`.
+Then load the repository root (`manifest.json`) in Chrome via **Load unpacked**, or load `dist/M3U8-Sniffer-firefox-v2.5.0.zip` in Firefox via `about:debugging`.
 
 ---
 
@@ -68,9 +78,10 @@ Then load the repository root (`manifest.json`) in Chrome via **Load unpacked**,
 |---|---|
 | `webRequest` | Observes network stream requests and media response headers (`Content-Type`, `Content-Range`, `Content-Length`, redirects) only while active. |
 | `scripting` | Dynamically registers/unregisters the content script when toggled ON/OFF and applies per-site exclusions. |
-| `storage` | Saves user preferences (`globalEnabled`, paused sites, panel layout) locally and holds temporary per-tab stream metadata in session storage while active. |
+| `storage` | Saves user preferences (`globalEnabled`, paused sites, panel layout, optional AVD settings) locally and holds temporary per-tab stream metadata in session storage while active. |
 | `tabs` | Reads the active tab domain for the popup and updates per-tab icons/badges. |
-| `declarativeNetRequest` | Attaches temporary session `Referer` / `Origin` headers for extension metadata probes on protected CDNs (cleared on teardown). |
+| `declarativeNetRequest` | Attaches temporary session `Referer` / `Origin` headers for extension metadata probes on protected CDNs (explicitly excluding `127.0.0.1` / `localhost`, cleared on teardown). |
+| `cookies` | Reads active-site session cookies on demand (only when both opt-in **AVD integration** and opt-in **Send session cookies** are enabled, downloading a page URL, and AVD reports cookie support); sent solely to `127.0.0.1` and never stored or logged. |
 | `<all_urls>` | Allows inspecting streams across any website the user enables. |
 
 ---

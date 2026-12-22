@@ -1099,7 +1099,8 @@
                             format: 'auto',
                             defaultLabel: 'Download page',
                             defaultTitle: 'Send current page URL to AVD downloader',
-                            isPageButton: true
+                            isPageButton: true,
+                            isPageDownload: true
                         }
                     );
                 });
@@ -1165,7 +1166,7 @@
             }
         }
 
-        async sendAvdDownloadWithFeedback(btnEl, labelEl, { url, title = '', format = 'auto', defaultLabel = 'AVD', defaultTitle = 'Send to AVD downloader', isPageButton = false }) {
+        async sendAvdDownloadWithFeedback(btnEl, labelEl, { url, title = '', format = 'auto', defaultLabel = 'AVD', defaultTitle = 'Send to AVD downloader', isPageButton = false, isPageDownload = false }) {
             if (!btnEl || btnEl.disabled || !url || !this.avdEnabled) return;
 
             const feedbackClasses = ['is-queued', 'is-duplicate', 'is-launched', 'is-error'];
@@ -1182,7 +1183,8 @@
                     url,
                     title,
                     format,
-                    referer: window.location.href
+                    referer: window.location.href,
+                    isPageDownload: Boolean(isPageDownload || isPageButton)
                 });
             } catch (err) {
                 res = { ok: false, error: err?.message || 'Extension unreachable' };
@@ -2116,11 +2118,12 @@
                     const labelEl = btnAvd.querySelector('.avd-btn-label');
                     await this.sendAvdDownloadWithFeedback(btnAvd, labelEl, {
                         url: targetUrl,
-                        title: '',
+                        title: isPageLink ? (document.title || '') : '',
                         format,
                         defaultLabel: 'AVD',
                         defaultTitle: 'Send selected stream to AVD downloader',
-                        isPageButton: false
+                        isPageButton: false,
+                        isPageDownload: isPageLink
                     });
                 });
             }

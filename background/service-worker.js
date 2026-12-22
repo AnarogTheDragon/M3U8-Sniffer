@@ -26,7 +26,8 @@ const STORAGE_KEYS = {
     GLOBAL_ENABLED: 'sniffer_global_enabled',
     DISABLED_SITES: 'sniffer_disabled_sites',
     AUTO_SHOW_PANEL: 'sniffer_auto_show_panel',
-    AVD_ENABLED: 'sniffer_avd_enabled'
+    AVD_ENABLED: 'sniffer_avd_enabled',
+    AVD_SEND_COOKIES: 'sniffer_avd_send_cookies'
 };
 
 const SESSION_KEYS = {
@@ -119,7 +120,8 @@ async function getSettings() {
         [STORAGE_KEYS.GLOBAL_ENABLED]: true,
         [STORAGE_KEYS.DISABLED_SITES]: [],
         [STORAGE_KEYS.AUTO_SHOW_PANEL]: true,
-        [STORAGE_KEYS.AVD_ENABLED]: false
+        [STORAGE_KEYS.AVD_ENABLED]: false,
+        [STORAGE_KEYS.AVD_SEND_COOKIES]: false
     });
 
     const disabledSites = Array.isArray(result[STORAGE_KEYS.DISABLED_SITES])
@@ -130,7 +132,8 @@ async function getSettings() {
         globalEnabled: result[STORAGE_KEYS.GLOBAL_ENABLED] !== false,
         disabledSites,
         autoShowPanel: result[STORAGE_KEYS.AUTO_SHOW_PANEL] !== false,
-        avdEnabled: result[STORAGE_KEYS.AVD_ENABLED] === true
+        avdEnabled: result[STORAGE_KEYS.AVD_ENABLED] === true,
+        avdSendCookies: result[STORAGE_KEYS.AVD_SEND_COOKIES] === true
     };
 }
 
@@ -328,21 +331,196 @@ async function ensureLoopbackDnrClear() {
 
 async function pingAVD() {
     await ensureLoopbackDnrClear();
-    try {
+
+    const doPing = async () => {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 800);
-        const res = await fetch(`${AVD_BASE_URL}/ping`, {
-            method: 'GET',
-            signal: controller.signal
-        });
-        clearTimeout(timeoutId);
-        return { online: !!res.ok };
+        try {
+            return await fetch(`${AVD_BASE_URL}/ping`, {
+                method: 'GET',
+                signal: controller.signal
+            });
+        } finally {
+            clearTimeout(timeoutId);
+        }
+    };
+
+    try {
+        let res = await doPing();
+        if (res.status === 403 && chrome.declarativeNetRequest) {
+            await clearAllSessionDnrRules();
+            res = await doPing();
+        }
+
+        let data = {};
+        try {
+            if (typeof res.text === 'function') {
+                const rawText = await res.text();
+                if (rawText) data = JSON.parse(rawText);
+            } else if (typeof res.json === 'function') {
+                data = (await res.json()) || {};
+            }
+        } catch (e) {}
+
+        return {
+            ...data,
+            online: !!res.ok,
+            httpStatus: res.status,
+            cookiesSupported: data?.cookiesSupported === true
+        };
     } catch (e) {
-        return { online: false };
+        return {
+            online: false,
+            networkError: true,
+            cookiesSupported: false
+        };
     }
 }
 
-async function sendToAVD({ url, title = '', format = 'auto', referer = '' }) {
+function isXOrTwitterHost(hostname = '') {
+    const host = String(hostname || '').toLowerCase();
+    return (
+        host === 'x.com' ||
+        host.endsWith('.x.com') ||
+        host === 'twitter.com' ||
+        host.endsWith('.twitter.com')
+    );
+}
+
+function getCookieQueryUrls(pageUrl) {
+    try {
+        const parsed = new URL(pageUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return [];
+        }
+        const urls = [parsed.href];
+        if (isXOrTwitterHost(parsed.hostname)) {
+            urls.push('https://x.com/', 'https://twitter.com/');
+        }
+        return [...new Set(urls)];
+    } catch (e) {
+        return [];
+    }
+}
+
+function getCookiesApi() {
+    if (typeof globalThis.browser !== 'undefined' && globalThis.browser?.cookies?.getAll) {
+        return globalThis.browser.cookies;
+    }
+    if (typeof chrome !== 'undefined' && chrome?.cookies?.getAll) {
+        return chrome.cookies;
+    }
+    return null;
+}
+
+async function resolveCookieStoreId(tab, cookiesApi) {
+    if (!tab || !cookiesApi) return null;
+    if (typeof tab.cookieStoreId === 'string' && tab.cookieStoreId) {
+        return tab.cookieStoreId;
+    }
+    if (tab.incognito && typeof tab.id === 'number' && typeof cookiesApi.getAllCookieStores === 'function') {
+        try {
+            const stores = await cookiesApi.getAllCookieStores();
+            const match = (stores || []).find(s => Array.isArray(s?.tabIds) && s.tabIds.includes(tab.id));
+            if (match?.id) return match.id;
+        } catch (e) {}
+    }
+    return null;
+}
+
+async function fetchCookiesForUrl(cookiesApi, targetUrl, storeId = null) {
+    const query = storeId ? { url: targetUrl, storeId } : { url: targetUrl };
+    try {
+        const cookies = await cookiesApi.getAll(query);
+        return Array.isArray(cookies) ? cookies : [];
+    } catch (e) {
+        if (storeId) {
+            try {
+                const fallback = await cookiesApi.getAll({ url: targetUrl });
+                return Array.isArray(fallback) ? fallback : [];
+            } catch (fallbackErr) {
+                return [];
+            }
+        }
+        return [];
+    }
+}
+
+async function collectPageCookies(pageUrl, tab = null) {
+    const cookiesApi = getCookiesApi();
+    if (!cookiesApi) return [];
+
+    const queryUrls = getCookieQueryUrls(pageUrl);
+    if (queryUrls.length === 0) return [];
+
+    const storeId = await resolveCookieStoreId(tab, cookiesApi);
+    const nowSec = Date.now() / 1000;
+    const deduped = new Map();
+
+    for (const queryUrl of queryUrls) {
+        const batch = await fetchCookiesForUrl(cookiesApi, queryUrl, storeId);
+        for (const cookie of batch) {
+            if (!cookie || typeof cookie.name !== 'string' || !cookie.name) continue;
+            if (typeof cookie.value !== 'string') continue;
+            if (cookie.expirationDate && cookie.expirationDate < nowSec) continue;
+
+            const domain = typeof cookie.domain === 'string' ? cookie.domain : '';
+            const path = typeof cookie.path === 'string' && cookie.path ? cookie.path : '/';
+            const dedupKey = `${domain}\0${path}\0${cookie.name}`;
+            if (deduped.has(dedupKey)) continue;
+
+            const mapped = {
+                domain,
+                hostOnly: typeof cookie.hostOnly === 'boolean' ? cookie.hostOnly : !domain.startsWith('.'),
+                path,
+                secure: Boolean(cookie.secure)
+            };
+            if (!cookie.session && typeof cookie.expirationDate === 'number' && Number.isFinite(cookie.expirationDate) && cookie.expirationDate > 0) {
+                mapped.expirationDate = cookie.expirationDate;
+            }
+            mapped.name = cookie.name;
+            mapped.value = cookie.value;
+
+            deduped.set(dedupKey, mapped);
+        }
+    }
+
+    return Array.from(deduped.values());
+}
+
+function isLikelyDirectMediaUrl(url) {
+    return isM3U8Url(url) || isDirectMediaUrl(url) || isSegmentUrl(url);
+}
+
+function stripUrlHash(url) {
+    try {
+        const parsed = new URL(url);
+        parsed.hash = '';
+        return parsed.href;
+    } catch (e) {
+        return '';
+    }
+}
+
+function shouldAttachCookiesForAvd({ url, referer = '', isPageDownload }, tabUrl = '') {
+    if (!url || isLikelyDirectMediaUrl(url)) return false;
+    if (typeof isPageDownload === 'boolean') return isPageDownload;
+    const normUrl = stripUrlHash(url);
+    if (!normUrl) return false;
+    if (tabUrl && normUrl === stripUrlHash(tabUrl)) return true;
+    if (referer && normUrl === stripUrlHash(referer)) return true;
+    return false;
+}
+
+function buildAvdProtocolFallback(url, format, title, referer) {
+    // Cold-launch via avd:// protocol only — never include cookies in protocol URLs
+    const params = new URLSearchParams({ url, format });
+    if (title) params.set('title', title);
+    if (referer) params.set('referer', referer);
+    return { ok: true, protocolUrl: `avd://download?${params.toString()}` };
+}
+
+async function sendToAVD({ url, title = '', format = 'auto', referer = '', includeCookies = false, tab = null }) {
     if (!url || typeof url !== 'string') {
         return { ok: false, error: 'Missing media URL' };
     }
@@ -358,35 +536,55 @@ async function sendToAVD({ url, title = '', format = 'auto', referer = '' }) {
     const safeFormat = AVD_ALLOWED_FORMATS.has(format) ? format : 'auto';
     const safeTitle = typeof title === 'string' ? title : '';
     const safeReferer = typeof referer === 'string' ? referer : '';
+    const attachCookies = includeCookies === true && !isLikelyDirectMediaUrl(url);
 
-    await ensureLoopbackDnrClear();
+    let pageCookies = [];
+    if (attachCookies) {
+        const pingRes = await pingAVD();
+        if (!pingRes.online && pingRes.networkError) {
+            return buildAvdProtocolFallback(url, safeFormat, safeTitle, safeReferer);
+        }
+        if (pingRes.online && pingRes.cookiesSupported) {
+            pageCookies = await collectPageCookies(url, tab);
+        }
+    } else {
+        await ensureLoopbackDnrClear();
+    }
+
+    const payload = {
+        url,
+        title: safeTitle,
+        format: safeFormat,
+        referer: safeReferer
+    };
+    if (pageCookies.length > 0) {
+        payload.cookies = pageCookies;
+    }
 
     const postOnce = async () => {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 2500);
-        const res = await fetch(`${AVD_BASE_URL}/download`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                url,
-                title: safeTitle,
-                format: safeFormat,
-                referer: safeReferer
-            }),
-            signal: controller.signal
-        });
-        clearTimeout(timeoutId);
-
-        let data = {};
-        let rawText = '';
         try {
-            rawText = await res.text();
-            if (rawText) {
-                data = JSON.parse(rawText);
-            }
-        } catch (e) {}
+            const res = await fetch(`${AVD_BASE_URL}/download`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+                signal: controller.signal
+            });
 
-        return { res, data, rawText };
+            let data = {};
+            let rawText = '';
+            try {
+                rawText = await res.text();
+                if (rawText) {
+                    data = JSON.parse(rawText);
+                }
+            } catch (e) {}
+
+            return { res, data, rawText };
+        } finally {
+            clearTimeout(timeoutId);
+        }
     };
 
     try {
@@ -408,11 +606,7 @@ async function sendToAVD({ url, title = '', format = 'auto', referer = '' }) {
             ...data
         };
     } catch (e) {
-        // AVD is not running yet -> cold-launch via avd:// protocol
-        const params = new URLSearchParams({ url, format: safeFormat });
-        if (safeTitle) params.set('title', safeTitle);
-        if (safeReferer) params.set('referer', safeReferer);
-        return { ok: true, protocolUrl: `avd://download?${params.toString()}` };
+        return buildAvdProtocolFallback(url, safeFormat, safeTitle, safeReferer);
     }
 }
 
@@ -1111,6 +1305,7 @@ async function getPopupState(tabId) {
         globalEnabled: settings.globalEnabled,
         autoShowPanel: settings.autoShowPanel,
         avdEnabled: settings.avdEnabled,
+        avdSendCookies: settings.avdSendCookies,
         disabledSites: settings.disabledSites,
         tabId: tab?.id || tabId || null,
         tabUrl,
@@ -1821,6 +2016,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return true;
     }
 
+    if (message.type === 'POPUP_SET_AVD_SEND_COOKIES') {
+        (async () => {
+            await chrome.storage.local.set({ [STORAGE_KEYS.AVD_SEND_COOKIES]: !!message.enabled });
+            const state = await getPopupState(message.tabId);
+            sendResponse(state);
+        })();
+        return true;
+    }
+
     if (message.type === 'POPUP_REMOVE_DISABLED_SITE') {
         (async () => {
             await setSiteEnabledState(message.hostname, true, message.tabId);
@@ -1905,11 +2109,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 return;
             }
 
+            const targetReferer = message.referer || check.url || '';
+            const includeCookies =
+                check.settings.avdEnabled &&
+                check.settings.avdSendCookies &&
+                shouldAttachCookiesForAvd(
+                    {
+                        url: message.url,
+                        referer: targetReferer,
+                        isPageDownload: message.isPageDownload
+                    },
+                    check.url || ''
+                );
+
+            let sourceTab = sender?.tab || null;
+            if (includeCookies && !sourceTab && targetTabId > 0) {
+                try {
+                    sourceTab = await chrome.tabs.get(targetTabId);
+                } catch (e) {}
+            }
+
             const result = await sendToAVD({
                 url: message.url,
                 title: message.title || '',
                 format: message.format || 'auto',
-                referer: message.referer || check.url || ''
+                referer: targetReferer,
+                includeCookies,
+                tab: sourceTab
             });
 
             if (result.protocolUrl) {
